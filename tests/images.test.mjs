@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { POST as chat } from "../app/api/agent/route.ts";
 import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
 import { MAX_IMAGE_BYTES } from "../lib/images.ts";
+import { stubChatPersistence } from "./stub-chat-persistence.mjs";
 
 // Wyłącznie dane testowe, bez .env i bez prawdziwych wywołań OpenRouter.
 process.env.NODE_ENV = "test";
@@ -18,7 +20,8 @@ const headers = () => ({ "Content-Type": "application/json", Origin: "http://loc
 const request = (path, body, extraHeaders = {}) => new Request(`http://localhost${path}`, {
   method: "POST", headers: { ...headers(), ...extraHeaders }, body: JSON.stringify(body),
 });
-const visionRequest = (parts) => request("/api/agent", { mode: "chat", messages: [{ id: "u", role: "user", parts }] });
+const chatBody = { mode: "chat", conversationId: randomUUID() };
+const visionRequest = (parts) => request("/api/agent", { ...chatBody, messages: [{ id: randomUUID(), role: "user", parts }] });
 const textPart = { type: "text", text: "Co jest na zdjęciu?" };
 const sse = (model) => ["Opis zdjęcia.", ""].map((text, i) => `data: ${JSON.stringify({
   id: "vision-response", ...(model ? { model } : {}), created: 0,
@@ -26,6 +29,7 @@ const sse = (model) => ["Opis zdjęcia.", ""].map((text, i) => `data: ${JSON.str
 })}\n\n`).join("") + "data: [DONE]\n\n";
 
 test("vision: pliki, historia i identyfikator modelu", async (t) => {
+  stubChatPersistence(t);
   await t.test("nieprawidłowe typy, zdalne URL, podróbki i ponad 4 MB nie trafiają do modelu", async () => {
     globalThis.fetch = async () => assert.fail("Nieprawidłowy plik nie może uruchomić sieci");
     const large = Buffer.alloc(MAX_IMAGE_BYTES + 1);
@@ -46,7 +50,7 @@ test("vision: pliki, historia i identyfikator modelu", async (t) => {
       calls.push(JSON.parse(options.body));
       return new Response(sse("test/actual-vision-model"), { headers: { "Content-Type": "text/event-stream" } });
     };
-    const client = new Chat({ transport: new DefaultChatTransport({ body: { mode: "chat" },
+    const client = new Chat({ generateId: randomUUID, transport: new DefaultChatTransport({ body: chatBody,
       fetch: async (_url, options) => chat(new Request("http://localhost/api/agent", { ...options, headers: headers() })),
     }) });
     await client.sendMessage({ text: "Opisz zdjęcie", files: [photo] });

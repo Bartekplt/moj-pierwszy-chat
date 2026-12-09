@@ -1,6 +1,13 @@
 import type { UIMessage } from "ai";
 import { DOCUMENT_TYPES } from "./documents.ts";
 
+export const chatIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+export const chatSaveError = "Nie udało się zapisać rozmowy. Odpowiedź może zniknąć po odświeżeniu strony.";
+
+export function conversationHref(id: string) {
+  return `/?${new URLSearchParams({ conversation: id })}`;
+}
+
 export const chatToolLabels = {
   web_search: "🔎 wyszukiwanie",
   aktualnyCzas: "🕒 aktualnyCzas",
@@ -14,6 +21,7 @@ export const chatToolLabels = {
   kalkulator: "🧮 kalkulator",
   czas: "🕒 czas",
   notatki: "📝 notatki",
+  zapiszProfil: "👤 pamięć użytkownika",
   diagnostyka: "⚙️ diagnostyka",
   oswiadczeniaZdrowotneUE: "📋 Oświadczenia zdrowotne UE",
 } as const;
@@ -25,6 +33,7 @@ export type ChatMessage = UIMessage<{
   modelId?: string | null; vision?: boolean;
   statistics?: { steps: number; toolCalls: number; elapsedMs: number };
   interrupted?: boolean; partialResults?: string[];
+  persisted?: true;
 }>;
 
 export function markChatInterrupted(messages: ChatMessage[], response: ChatMessage): ChatMessage[] {

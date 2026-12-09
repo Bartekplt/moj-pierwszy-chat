@@ -10,14 +10,14 @@ import SpreadsheetResult from "./spreadsheet-result";
 import CurrencyResult from "./currency-result";
 import ThemeSwitch from "./theme-switch";
 import ToolSteps from "./tool-steps";
-import { markChatInterrupted, prepareAgentMessages, type ChatMessage } from "../lib/chat";
+import { chatSaveError, conversationHref, markChatInterrupted, prepareAgentMessages, type ChatMessage } from "../lib/chat";
 import { IMAGE_PROMPTS, imageFailureToShow, isGeneratedImage, matchesImageType, photoSelectionError } from "../lib/images";
 import { DOCUMENT_INPUT_ERROR, DOCUMENT_LIMIT, DOCUMENT_REQUEST_ERROR, DOCUMENT_TYPES, documentType, matchesDocumentType } from "../lib/documents";
 
 const transport = new DefaultChatTransport<ChatMessage>({
   api: "/api/agent",
-  prepareSendMessagesRequest: ({ messages }) => ({
-    body: { mode: "chat", messages: prepareAgentMessages(messages) },
+  prepareSendMessagesRequest: ({ id, messages, body }) => ({
+    body: { mode: "chat", conversationId: id, newConversation: body?.newConversation, messages: prepareAgentMessages(messages) },
   }),
   fetch: async (url, options) => {
     const body = options?.body;
@@ -31,7 +31,19 @@ const transport = new DefaultChatTransport<ChatMessage>({
 
 const elapsedSeconds = new Intl.NumberFormat("pl-PL", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
-export default function Chat() {
+export default function Chat({ initialConversationId, initialMessages, initialConversationExists = false,
+  historyUnavailable = false, initialProfileName = null }: {
+  initialConversationId: string;
+  initialMessages: ChatMessage[];
+  initialConversationExists?: boolean;
+  historyUnavailable?: boolean;
+  initialProfileName?: string | null;
+}) {
+  const [conversationId, setConversationId] = useState(initialConversationId);
+  const [newConversationName, setNewConversationName] = useState<string | null>(null);
+  const [startingConversation, setStartingConversation] = useState(false);
+  const profileName = conversationId === initialConversationId ? initialProfileName : newConversationName;
+  const historyBlocked = historyUnavailable && conversationId === initialConversationId;
   const [mode, setMode] = useState<"chat" | "analysis">("chat");
   const [message, setMessage] = useState("");
   const [leaving, setLeaving] = useState(false);
@@ -44,9 +56,14 @@ export default function Chat() {
   const documentInput = useRef<HTMLInputElement>(null);
   const requestPending = useRef(false);
   const stopRequested = useRef(false);
+  const persistedConversationId = useRef(initialConversationExists ? initialConversationId : null);
   const { messages, sendMessage: sendChatMessage, status, error, stop, setMessages } = useChat<ChatMessage>({
+    id: conversationId,
+    messages: conversationId === initialConversationId ? initialMessages : [],
+    generateId: () => crypto.randomUUID(),
     transport,
     onFinish: ({ isAbort, message }) => {
+      if (message.metadata?.persisted) persistedConversationId.current = conversationId;
       if (isAbort && stopRequested.current) setMessages((history) => markChatInterrupted(history, message));
     },
   });
@@ -55,14 +72,14 @@ export default function Chat() {
     (part.state === "input-streaming" || part.state === "input-available"),
   )) === true;
   const agentWorking = status === "submitted" || status === "streaming";
-  const waiting = agentWorking || generating || readingAttachment;
+  const waiting = agentWorking || generating || readingAttachment || startingConversation;
   const conversation = useRef<HTMLElement>(null);
 
   useEffect(() => {
     conversation.current?.scrollTo({ top: conversation.current.scrollHeight });
   }, [messages, status, generating]);
 
-  const errorMessage = error && (error.message.startsWith("Brak konfiguracji:") ||
+  const errorMessage = error && (error.message === chatSaveError || error.message.startsWith("Brak konfiguracji:") ||
       [DOCUMENT_REQUEST_ERROR, DOCUMENT_INPUT_ERROR].includes(error.message))
     ? error.message
     : messages.some((item) => item.parts.some((part) => part.type === "file" && part.mediaType.startsWith("image/") && item.role === "user"))
@@ -92,14 +109,45 @@ export default function Chat() {
     }
   }
 
+  async function startConversation() {
+    if (waiting || leaving || requestPending.current) return;
+    setStartingConversation(true);
+    let name: string | null = null;
+    try {
+      const response = await fetch("/api/profile", { cache: "no-store", signal: AbortSignal.timeout(5_000) });
+      if (response.status === 401) {
+        window.location.replace("/");
+        return;
+      }
+      if (response.ok) {
+        const profile = await response.json();
+        if (typeof profile.name === "string") name = profile.name;
+      }
+    } catch {
+      // Rozmowa może się zacząć również przy chwilowym błędzie odczytu profilu.
+    } finally {
+      setStartingConversation(false);
+    }
+    const id = crypto.randomUUID();
+    window.history.replaceState(null, "", conversationHref(id));
+    setNewConversationName(name);
+    setConversationId(id);
+    setMode("chat");
+    setMessage("");
+    setAttachment(undefined);
+    setImageError("");
+  }
+
   function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = message.trim();
-    if ((!text && !attachment) || waiting || leaving || requestPending.current) return;
+    if ((!text && !attachment) || historyBlocked || waiting || leaving || requestPending.current) return;
     requestPending.current = true;
     setImageError("");
     const defaultText = attachment?.mediaType.startsWith("image/") ? "Opisz to zdjęcie." : "Podsumuj załączony dokument.";
-    void sendChatMessage({ text: text || defaultText, files: attachment ? [attachment] : undefined })
+    void sendChatMessage({ text: text || defaultText, files: attachment ? [attachment] : undefined }, {
+      body: { newConversation: persistedConversationId.current !== conversationId },
+    })
       .finally(() => { requestPending.current = false; });
     setMessage("");
     setAttachment(undefined);
@@ -139,7 +187,7 @@ export default function Chat() {
 
   async function generatePicture() {
     const prompt = message.trim();
-    if (!prompt || waiting || leaving || requestPending.current) return;
+    if (!prompt || historyBlocked || waiting || leaving || requestPending.current) return;
     if (Array.from(message).length > 500) {
       setImageError("Opis obrazu może mieć najwyżej 500 znaków.");
       return;
@@ -148,7 +196,9 @@ export default function Chat() {
     setGenerating(true);
     requestPending.current = true;
     try {
-      await sendChatMessage({ text: "Wygeneruj obraz: " + prompt });
+      await sendChatMessage({ text: "Wygeneruj obraz: " + prompt }, {
+        body: { newConversation: persistedConversationId.current !== conversationId },
+      });
       setMessage("");
     } finally {
       requestPending.current = false;
@@ -167,9 +217,11 @@ export default function Chat() {
           </div>
         </div>
         <div className="header-actions">
+          <Link className="workspace-link" href="/history" prefetch={false}>Historia</Link>
+          <Link className="workspace-link" href="/profile" prefetch={false}>Profil</Link>
           <Link className="workspace-link" href="/dashboard">Podróże</Link>
           <ThemeSwitch />
-          <button className="secondary" type="button" onClick={logout} disabled={leaving || generating}>
+          <button className="secondary" type="button" onClick={logout} disabled={leaving || generating || startingConversation}>
             {leaving ? "Wychodzę…" : "Wyjdź"}
           </button>
         </div>
@@ -179,6 +231,7 @@ export default function Chat() {
           disabled={waiting || leaving} onClick={() => setMode("chat")}>Zwykły czat</button>
         <button type="button" className={mode === "analysis" ? "" : "secondary"} aria-pressed={mode === "analysis"}
           disabled={waiting || leaving} onClick={() => setMode("analysis")}>Analiza JSON</button>
+        <button type="button" className="secondary" disabled={waiting || leaving} onClick={startConversation}>Nowa rozmowa</button>
       </nav>
       {logoutError && <p className="error" role="alert">{logoutError}</p>}
       {mode === "analysis" ? <MessageAnalysis leaving={leaving} /> : <div className="chat-panel">
@@ -186,8 +239,8 @@ export default function Chat() {
         {messages.length === 0 && (
           <div className="conversation-empty">
             <span className="chat-mark" aria-hidden="true" />
-            <h2>W czym mogę pomóc?</h2>
-            <p>Zadaj pytanie, dodaj plik do analizy lub opisz obraz, który chcesz stworzyć.</p>
+            <h2>{profileName ? `Cześć, ${profileName}!` : "Cześć!"}</h2>
+            <p>{profileName ? "W czym mogę Ci dziś pomóc?" : "Jak mam się do Ciebie zwracać? Napisz np. „Mam na imię Ola”."}</p>
           </div>
         )}
         {messages.map((item) => (
@@ -265,10 +318,11 @@ export default function Chat() {
         ))}
       </section>
       <div className="composer-panel">
+      {historyBlocked && <p className="error" role="alert">Nie udało się wczytać historii. Odśwież stronę lub wybierz „Nowa rozmowa”.</p>}
       {waiting && (
         <p className="activity" role="status">
           <span className="activity-dot" aria-hidden="true" />
-          {generating ? "Generuję obraz…" : readingAttachment ? "Wczytuję załącznik…" : status === "submitted" ? "Czekam na odpowiedź…" : "Agent pisze…"}
+          {startingConversation ? "Otwieram nową rozmowę…" : generating ? "Generuję obraz…" : readingAttachment ? "Wczytuję załącznik…" : status === "submitted" ? "Czekam na odpowiedź…" : "Agent pisze…"}
         </p>
       )}
       {error && <p className="error" role="alert">{errorMessage}</p>}
@@ -283,12 +337,12 @@ export default function Chat() {
             value={message}
             onChange={(event) => setMessage(event.target.value)}
             autoComplete="off"
-            disabled={waiting || leaving}
+            disabled={historyBlocked || waiting || leaving}
           />
           {agentWorking ? (
             <button type="button" className="secondary" onClick={() => void stopAgent()} disabled={leaving}>Stop</button>
           ) : (
-            <button type="submit" disabled={waiting || leaving || (!message.trim() && !attachment)}>
+            <button type="submit" disabled={historyBlocked || waiting || leaving || (!message.trim() && !attachment)}>
               {waiting ? "Czekaj…" : "Wyślij"}
             </button>
           )}

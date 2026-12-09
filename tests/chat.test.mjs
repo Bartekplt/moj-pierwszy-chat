@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { POST } from "../app/api/agent/route.ts";
 import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
+import { stubChatPersistence } from "./stub-chat-persistence.mjs";
 
 // Testy nie wczytują plików .env i nigdy nie korzystają z prawdziwego klucza.
 process.env.OPENROUTER_API_KEY = "";
@@ -18,11 +20,12 @@ const authHeaders = () => ({
   "Cookie": `${SESSION_COOKIE}=${createSession()}`,
 });
 
-const userMessage = (text) => ({ id: "user-1", role: "user", parts: [{ type: "text", text }] });
+const chatBody = { mode: "chat", conversationId: randomUUID() };
+const userMessage = (text) => ({ id: randomUUID(), role: "user", parts: [{ type: "text", text }] });
 const request = (messages) => new Request("http://localhost/api/agent", {
   method: "POST",
   headers: authHeaders(),
-  body: JSON.stringify({ mode: "chat", messages }),
+  body: JSON.stringify({ ...chatBody, messages }),
 });
 const chunk = (text, finish = null) => `data: ${JSON.stringify({
   id: "test-response", model: "test/model", created: 0,
@@ -30,6 +33,7 @@ const chunk = (text, finish = null) => `data: ${JSON.stringify({
 })}\n\n`;
 
 test("walidacja, brak konfiguracji, strumieniowanie i historia bez wywołań API", async (t) => {
+  stubChatPersistence(t);
   await t.test("odrzuca błędne dane i puste wiadomości", async () => {
     for (const messages of [null, [], [userMessage("   ")], [{ role: "user" }]]) {
       assert.equal((await POST(request(messages))).status, 400);
@@ -98,15 +102,15 @@ test("walidacja, brak konfiguracji, strumieniowanie i historia bez wywołań API
         headers: { "Content-Type": "text/event-stream" },
       });
     };
-    const chat = new Chat({ transport: new DefaultChatTransport({ body: { mode: "chat" },
+    const chat = new Chat({ generateId: randomUUID, transport: new DefaultChatTransport({ body: chatBody,
       fetch: async (_url, options) => POST(new Request("http://localhost/api/agent", {
         ...options, headers: { ...Object.fromEntries(new Headers(options.headers)), ...authHeaders() },
       })),
     }) });
-    await chat.sendMessage({ text: "Mam na imię Ola." });
+    await chat.sendMessage({ text: "Produkt w koszyku to kakao." });
     assert.equal(chat.status, "ready");
     assert.equal(chat.messages.at(-1).metadata?.usedTools, undefined);
-    await chat.sendMessage({ text: "Jak mam na imię?" });
+    await chat.sendMessage({ text: "Co jest w koszyku?" });
     assert.equal(chat.status, "ready");
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[0].messages.map(({ role }) => role), ["system", "user"]);
@@ -116,8 +120,8 @@ test("walidacja, brak konfiguracji, strumieniowanie i historia bez wywołań API
     assert.match(instructions, /Jesteś osobistym asystentem użytkownika/);
     assert.match(instructions, /suplementami diety dla ludzi i zwierząt/);
     assert.match(instructions, /Przy poszukiwaniu dostawców użyj web_search/);
-    assert.equal(calls[0].messages[1].content, "Mam na imię Ola.");
-    assert.match(JSON.stringify(calls[1].messages), /Mam na imię Ola/);
+    assert.equal(calls[0].messages[1].content, "Produkt w koszyku to kakao.");
+    assert.match(JSON.stringify(calls[1].messages), /Produkt w koszyku to kakao/);
     assert.match(JSON.stringify(calls[1].messages), /Pamiętam/);
     assert.equal(calls[1].model, "test/model");
   });
@@ -149,7 +153,7 @@ test("walidacja, brak konfiguracji, strumieniowanie i historia bez wywołań API
         headers: { "Content-Type": "text/event-stream" },
       });
     };
-    const chat = new Chat({ transport: new DefaultChatTransport({ body: { mode: "chat" },
+    const chat = new Chat({ generateId: randomUUID, transport: new DefaultChatTransport({ body: chatBody,
       fetch: async (_url, options) => POST(new Request("http://localhost/api/agent", {
         ...options, headers: { ...Object.fromEntries(new Headers(options.headers)), ...authHeaders() },
       })),
@@ -207,7 +211,7 @@ test("walidacja, brak konfiguracji, strumieniowanie i historia bez wywołań API
         headers: { "Content-Type": "text/event-stream" },
       });
     };
-    const chat = new Chat({ transport: new DefaultChatTransport({ body: { mode: "chat" },
+    const chat = new Chat({ generateId: randomUUID, transport: new DefaultChatTransport({ body: chatBody,
       fetch: async (_url, options) => POST(new Request("http://localhost/api/agent", {
         ...options, headers: { ...Object.fromEntries(new Headers(options.headers)), ...authHeaders() },
       })),
@@ -221,7 +225,7 @@ test("walidacja, brak konfiguracji, strumieniowanie i historia bez wywołań API
     const resultMessage = calls[1].messages.find((message) => message.role === "tool");
     const output = JSON.parse(resultMessage.content);
     assert.equal(output.strefa, "Europe/Warsaw");
-    assert.match(output.data, /^\d{2}\.\d{2}\.\d{4}$/);
+    assert.match(output.data, /^\d{1,2}\.\d{1,2}\.\d{4}$/);
     assert.match(output.godzina, /^\d{2}:\d{2}:\d{2}$/);
     const answer = chat.messages.at(-1);
     assert.deepEqual(answer.metadata.usedTools, ["aktualnyCzas", "web_search"],

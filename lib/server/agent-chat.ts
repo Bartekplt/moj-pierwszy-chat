@@ -7,7 +7,7 @@ import { oswiadczeniaZdrowotneUE } from "./health-claims-tool.ts";
 import { createImageTool } from "./image-generation.ts";
 import { ImageGenerationError } from "./image-errors.ts";
 import { imageFailureMessages } from "../image-errors.ts";
-import { chatToolLabels, type ChatMessage, type ChatToolName, type ChatToolStep } from "../chat.ts";
+import { chatIdPattern, chatSaveError, chatToolLabels, type ChatMessage, type ChatToolName, type ChatToolStep } from "../chat.ts";
 import { partialToolResult } from "./partial-tool-result.ts";
 import { abortable, ChatToolError, createChatTask, sourceTimeoutMessage, toolTimeoutMs } from "./chat-task.ts";
 import { isValidPhoto } from "./image-input.ts";
@@ -17,6 +17,9 @@ import { googleIds } from "../spreadsheets.ts";
 import { decodeDocument, type ChatDocument } from "./document-input.ts";
 import { createPdfTool } from "./pdf-tool.ts";
 import { createSpreadsheetTool } from "./spreadsheet-tool.ts";
+import { commerceQuestionField, extractUserProfile, nextCommerceQuestion, profileFacts, profileInstructions,
+  shouldAskCommerceQuestion, type UserProfile } from "./user-profile.ts";
+import { z } from "zod";
 import {
   APICallError,
   convertToModelMessages,
@@ -25,8 +28,10 @@ import {
   InvalidToolInputError,
   streamText,
   toUIMessageStream,
+  tool,
   validateUIMessages,
   wrapLanguageModel,
+  type InferUIMessageChunk,
   type TextStreamPart,
 } from "ai";
 
@@ -34,6 +39,10 @@ const responseError =
   "Nie udało się uzyskać odpowiedzi. Sprawdź klucz, identyfikator modelu i środki w OpenRouter, a następnie spróbuj ponownie.";
 const parcelNumber = new Intl.NumberFormat("pl-PL");
 const parcelPlural = new Intl.PluralRules("pl");
+
+function messageText(message: ChatMessage, separator = "") {
+  return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join(separator);
+}
 
 function calculationPlan(message: ChatMessage | undefined) {
   if (message?.parts.some((part) => part.type === "file")) return;
@@ -57,8 +66,19 @@ function calculationPlan(message: ChatMessage | undefined) {
   };
 }
 
-export async function chatResponse(request: Request, body: unknown, startedAt = performance.now(), chatStepLimit = 10) {
+export async function chatResponse(
+  request: Request,
+  body: unknown,
+  startedAt = performance.now(),
+  chatStepLimit = 10,
+  saveTurn?: (user: ChatMessage, assistant: ChatMessage) => Promise<boolean | void>,
+  profileStore?: {
+    load: (signal: AbortSignal) => Promise<UserProfile | null>;
+    save: (profile: UserProfile, signal: AbortSignal) => Promise<boolean>;
+  },
+) {
   let messages: ChatMessage[];
+  let userMessage: ChatMessage;
   const documents = new Map<string, ChatDocument>();
 
   try {
@@ -97,10 +117,12 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
         ),
       ) ||
       lastMessage?.role !== "user" ||
+      (saveTurn && !chatIdPattern.test(lastMessage.id)) ||
       !lastMessage.parts.some((part) => (part.type === "text" && part.text.trim()) || part.type === "file")
     ) {
       throw new Error("Nieprawidłowe wiadomości");
     }
+    userMessage = lastMessage;
   } catch {
     return new Response("Nieprawidłowa rozmowa. Wpisz niepustą wiadomość.", { status: 400 });
   }
@@ -127,6 +149,35 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
 
   try {
     const task = createChatTask(request.signal, startedAt);
+    const profile = await profileStore?.load(task.signal).catch(() => undefined);
+    task.signal.throwIfAborted();
+    const plan = calculationPlan(userMessage);
+    const userText = messageText(userMessage, "\n");
+    const previousMessage = messages.at(-2);
+    const previousQuestion = previousMessage?.role === "assistant" ? commerceQuestionField(messageText(previousMessage)) : undefined;
+    const answerTo = profile !== undefined && previousQuestion && !profile?.preferences[previousQuestion] ? previousQuestion : undefined;
+    const proposedProfile = extractUserProfile(userText, answerTo);
+    const answeredPreference = Boolean(answerTo && proposedProfile.preferences[answerTo]);
+    const askAboutCommerce = profile !== undefined && !plan && shouldAskCommerceQuestion(userText, answeredPreference);
+    const askedCommerceFields = askAboutCommerce ? messages.flatMap((message) => {
+      const field = message.role === "assistant" ? commerceQuestionField(messageText(message)) : undefined;
+      return field ? [field] : [];
+    }) : [];
+    const newFacts = profileFacts(proposedProfile);
+    let profileSaved = false;
+    const canSaveProfile = profileStore && !plan && chatStepLimit > 1 && Object.keys(newFacts).length > 0;
+    const zapiszProfil = canSaveProfile && tool({
+      description: "Zapisuje wyłącznie fakty z bieżącej wiadomości, które serwer zweryfikował jako podane wprost.",
+      inputSchema: z.strictObject({}),
+      execute: async (_, { abortSignal }) => {
+        try {
+          profileSaved = await profileStore.save(proposedProfile, abortSignal ?? task.signal);
+          return profileSaved ? { zapamiętano: newFacts } : { blad: "Nie zapisano nowych informacji w profilu." };
+        } catch {
+          throw new ChatToolError("Nie udało się zapisać informacji w profilu.");
+        }
+      },
+    });
     let searchDeadline: AbortSignal | undefined;
     const openrouter = createOpenRouter({ apiKey, fetch: (url, options) => {
       if (!searchDeadline) return fetch(url, options);
@@ -146,8 +197,9 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
       pogoda, waluty, swieta, wikipedia, kalkulator, czas,
       oswiadczeniaZdrowotneUE,
       notatki: createNotesTool(request),
+      ...(zapiszProfil ? { zapiszProfil } : {}),
       diagnostyka: createDiagnosticsTool(chatModel.modelId, (): string[] => Object.keys(tools), chatStepLimit),
-    } satisfies Record<ChatToolName, unknown>);
+    } satisfies Record<Exclude<ChatToolName, "zapiszProfil">, unknown>);
     const usedTools: ChatToolName[] = [];
     const toolSteps: ChatToolStep[] = [];
     const seenToolCalls = new Set<string>();
@@ -201,9 +253,11 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
         })) };
       },
     } });
-    const instructions = `${assistantInstructions}\n\nBieżąca data (Europe/Warsaw): ${new Date().toLocaleDateString("pl-PL", { timeZone: "Europe/Warsaw" })}.`;
-    const plan = calculationPlan(messages.at(-1));
-    const toolsWithoutSearch = (Object.keys(tools) as ChatToolName[]).filter((name) => name !== "web_search");
+    const instructions = `${assistantInstructions}\n\nBieżąca data (Europe/Warsaw): ${new Date().toLocaleDateString("pl-PL", { timeZone: "Europe/Warsaw" })}.` +
+      (zapiszProfil ? "\n\nPo użyciu zapiszProfil odpowiedz na pozostałą część wiadomości. Aplikacja sama potwierdzi zapisane fakty. Nie powtarzaj potwierdzenia." : "") +
+      profileInstructions(profile ?? null);
+    const toolsWithoutProfile = (Object.keys(tools) as ChatToolName[]).filter((name) => name !== "zapiszProfil");
+    const toolsWithoutSearch = toolsWithoutProfile.filter((name) => name !== "web_search");
     let summaryStep: number | undefined;
     let toolFailureStep: number | undefined;
     let hitStepLimit = false;
@@ -216,6 +270,9 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
         hitStepLimit = stepNumber === chatStepLimit - 1;
         const plannedStep = plan?.operations[stepNumber];
         const summarize = hitStepLimit || Boolean(task.failure) || task.count() >= task.toolLimit;
+        if (zapiszProfil && stepNumber === 0) return {
+          activeTools: ["zapiszProfil"], toolChoice: { type: "tool", toolName: "zapiszProfil" },
+        };
         // Model dostaje tylko bieżącą czynność i wyniki wykorzystane w tej rozmowie.
         const planMessages = plan ? [...initialMessages.slice(0, -1), {
           role: "user" as const,
@@ -233,7 +290,7 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
           ].filter(Boolean).join("\n"),
         }] : undefined;
         if (!summarize) {
-          if (!plan) return;
+          if (!plan) return zapiszProfil ? { activeTools: toolsWithoutProfile } : undefined;
           if (plannedStep) return {
             messages: planMessages, activeTools: [plannedStep.tool], toolChoice: { type: "tool", toolName: plannedStep.tool },
           };
@@ -346,10 +403,21 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
 
     function writeStop(controller: TransformStreamDefaultController<ChatStreamPart>, text: string) {
       limitReported = true;
-      const id = "agent-step-limit";
+      writeChatText(controller, "agent-step-limit", text);
+    }
+
+    function writeChatText(controller: TransformStreamDefaultController<ChatStreamPart>, id: string, text: string) {
       controller.enqueue({ type: "text-start", id });
       controller.enqueue({ type: "text-delta", id, text: `${hasText ? "\n\n" : ""}${text}` });
       controller.enqueue({ type: "text-end", id });
+      hasText = true;
+    }
+
+    function reportProfileSave(controller: TransformStreamDefaultController<ChatStreamPart>) {
+      if (!profileSaved || request.signal.aborted) return;
+      profileSaved = false;
+      const facts = Object.entries(newFacts).map(([label, value]) => `${label}: ${value}`);
+      writeChatText(controller, "profile-saved", `Zapamiętałem — ${facts.join(", ")}.`);
     }
 
     const responseStream = result.stream.pipeThrough(new TransformStream<ChatStreamPart, ChatStreamPart>({
@@ -422,7 +490,14 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
         if (part.type === "source" && part.sourceType === "url" && observations.size < 8) {
           observations.add("Odnalezione odnośniki są w źródłach odpowiedzi.");
         }
-        if (part.type === "finish") reportStop(controller);
+        if (part.type === "finish") {
+          reportStop(controller);
+          const question = askAboutCommerce && part.finishReason === "stop" && !modelFailure && !task.failure && !request.signal.aborted
+            ? nextCommerceQuestion(profile ?? null, profileSaved ? proposedProfile : null, askedCommerceFields)
+            : undefined;
+          reportProfileSave(controller);
+          if (question) writeChatText(controller, "commerce-profile-question", question);
+        }
         controller.enqueue(part);
         if (part.type === "tool-result" && !part.dynamic && part.toolName === "wikipedia" && "url" in part.output) {
           controller.enqueue({
@@ -443,62 +518,80 @@ export async function chatResponse(request: Request, body: unknown, startedAt = 
       },
       flush(controller) {
         reportStop(controller);
+        reportProfileSave(controller);
       },
     }));
 
     // AI SDK 7: osobny konwerter strumienia do protokołu useChat.
-    return createUIMessageStreamResponse({
-      stream: toUIMessageStream({
-        stream: responseStream,
-        tools,
-        originalMessages: messages,
-        sendReasoning: false,
-        sendSources: true,
-        messageMetadata: ({ part }) => {
-          if (part.type === "start-step") {
-            stepNumber++;
-            webSearchInStep = false;
-            nativeSearchPending = false;
-          }
-          if (part.type === "finish-step") return { modelId: modelResponses.shift()?.modelId ?? null, vision };
-          if (part.type === "finish" || part.type === "abort" || (part.type === "text-end" && part.id === "agent-step-limit")) {
-            return { statistics: { steps: modelCalls,
-              toolCalls: task.count(), elapsedMs: task.elapsedMs() } };
-          }
-          if (part.type === "source" && part.sourceType === "url") {
-            const toolRetrievedAt = part.providerMetadata?.laba?.toolRetrievedAt;
-            if (typeof toolRetrievedAt === "string") return { retrievedAt: toolRetrievedAt };
-            // Natywne wyszukiwanie może zwrócić źródła bez jawnego tool-call.
-            if (!webSearchInStep) {
-              recordToolUse("web_search");
-              webSearchInStep = true;
-              nativeSearchPending = true;
-            }
-            return { retrievedAt: new Date().toISOString(), ...toolMetadata() };
-          }
-          const nativeCall = part.type === "tool-call" && !part.invalid && part.toolName === "web_search";
-          const localCall = (part.type === "tool-result" || part.type === "tool-error") && task.executed.has(part.toolCallId);
-          if ((nativeCall || localCall) && Object.hasOwn(chatToolLabels, part.toolName)) {
-            const name = part.toolName as ChatToolName;
-            if (seenToolCalls.has(part.toolCallId)) return;
-            seenToolCalls.add(part.toolCallId);
-            // Źródło i jawne wywołanie tej samej operacji nie tworzą dwóch etykiet.
-            if (part.toolName === "web_search" && nativeSearchPending) {
-              nativeSearchPending = false;
-            } else {
-              recordToolUse(name);
-            }
-            if (part.toolName === "web_search") webSearchInStep = true;
-            return toolMetadata();
-          }
-        },
-        onError: (error) => {
-          if (error instanceof ChatToolError) return error.message;
-          if (error instanceof ImageGenerationError) return error.message;
-          if (InvalidToolInputError.isInstance(error) && error.toolName === "generujObraz") return imageFailureMessages.input;
-          return currentResponseError;
-        },
+    let saveFailed = false;
+    let persisted = false;
+    const uiStream = toUIMessageStream({
+      stream: responseStream,
+      tools,
+      originalMessages: messages,
+      sendReasoning: false,
+      sendSources: true,
+      onEnd: saveTurn && (async ({ responseMessage, outcome, isAborted, finishReason }) => {
+        if (isAborted || outcome.status !== "completed" || finishReason === "error" || modelFailure) return;
+        try {
+          persisted = await saveTurn(userMessage, responseMessage) === true;
+        } catch {
+          console.error("Nie udało się zapisać odpowiedzi czatu w Supabase.");
+          saveFailed = true;
+        }
       }),
+      messageMetadata: ({ part }) => {
+        if (part.type === "start-step") {
+          stepNumber++;
+          webSearchInStep = false;
+          nativeSearchPending = false;
+        }
+        if (part.type === "finish-step") return { modelId: modelResponses.shift()?.modelId ?? null, vision };
+        if (part.type === "finish" || part.type === "abort" || (part.type === "text-end" && part.id === "agent-step-limit")) {
+          return { statistics: { steps: modelCalls,
+            toolCalls: task.count(), elapsedMs: task.elapsedMs() } };
+        }
+        if (part.type === "source" && part.sourceType === "url") {
+          const toolRetrievedAt = part.providerMetadata?.laba?.toolRetrievedAt;
+          if (typeof toolRetrievedAt === "string") return { retrievedAt: toolRetrievedAt };
+          // Natywne wyszukiwanie może zwrócić źródła bez jawnego tool-call.
+          if (!webSearchInStep) {
+            recordToolUse("web_search");
+            webSearchInStep = true;
+            nativeSearchPending = true;
+          }
+          return { retrievedAt: new Date().toISOString(), ...toolMetadata() };
+        }
+        const nativeCall = part.type === "tool-call" && !part.invalid && part.toolName === "web_search";
+        const localCall = (part.type === "tool-result" || part.type === "tool-error") && task.executed.has(part.toolCallId);
+        if ((nativeCall || localCall) && Object.hasOwn(chatToolLabels, part.toolName)) {
+          const name = part.toolName as ChatToolName;
+          if (seenToolCalls.has(part.toolCallId)) return;
+          seenToolCalls.add(part.toolCallId);
+          // Źródło i jawne wywołanie tej samej operacji nie tworzą dwóch etykiet.
+          if (part.toolName === "web_search" && nativeSearchPending) {
+            nativeSearchPending = false;
+          } else {
+            recordToolUse(name);
+          }
+          if (part.toolName === "web_search") webSearchInStep = true;
+          return toolMetadata();
+        }
+      },
+      onError: (error) => {
+        if (error instanceof ChatToolError) return error.message;
+        if (error instanceof ImageGenerationError) return error.message;
+        if (InvalidToolInputError.isInstance(error) && error.toolName === "generujObraz") return imageFailureMessages.input;
+        return currentResponseError;
+      },
+    });
+    return createUIMessageStreamResponse({
+      stream: saveTurn ? uiStream.pipeThrough(new TransformStream<InferUIMessageChunk<ChatMessage>, InferUIMessageChunk<ChatMessage>>({
+        flush(controller) {
+          if (saveFailed) controller.enqueue({ type: "error", errorText: chatSaveError });
+          if (persisted) controller.enqueue({ type: "message-metadata", messageMetadata: { persisted: true } });
+        },
+      })) : uiStream,
     });
   } catch {
     return new Response(currentResponseError, { status: 502 });

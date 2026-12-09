@@ -1,10 +1,11 @@
 import { analyzeMessage, AnalysisError } from "./analysis.ts";
+import type { UserProfile } from "./user-profile.ts";
 
 function json(body: unknown, status = 200) {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-export async function analysisResponse(request: Request, body: unknown) {
+export async function analysisResponse(request: Request, body: unknown, loadProfile?: (signal: AbortSignal) => Promise<UserProfile | null>) {
   let message: string;
   try {
     if (!body || typeof body !== "object" || Array.isArray(body) ||
@@ -23,7 +24,9 @@ export async function analysisResponse(request: Request, body: unknown) {
     return json({ error: "Brak konfiguracji: uzupełnij OPENROUTER_API_KEY i OPENROUTER_MODEL na serwerze i uruchom go ponownie." }, 503);
   }
   try {
-    const analysis = await analyzeMessage({ message, model, apiKey, signal: request.signal });
+    const profile = await loadProfile?.(request.signal).catch(() => null);
+    const style = profile?.preferences.customer_reply_tone;
+    const analysis = await analyzeMessage({ message, model, apiKey, signal: request.signal, style });
     return json(analysis);
   } catch (error) {
     const failure = error instanceof AnalysisError ? error : new AnalysisError("provider");
