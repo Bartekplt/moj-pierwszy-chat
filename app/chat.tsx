@@ -10,6 +10,7 @@ import SpreadsheetResult from "./spreadsheet-result";
 import CurrencyResult from "./currency-result";
 import ThemeSwitch from "./theme-switch";
 import ToolSteps from "./tool-steps";
+import KnowledgeSources from "./knowledge-sources";
 import { chatSaveError, conversationHref, markChatInterrupted, prepareAgentMessages, type ChatMessage } from "../lib/chat";
 import { IMAGE_PROMPTS, imageFailureToShow, isGeneratedImage, matchesImageType, photoSelectionError } from "../lib/images";
 import { DOCUMENT_INPUT_ERROR, DOCUMENT_LIMIT, DOCUMENT_REQUEST_ERROR, DOCUMENT_TYPES, documentType, matchesDocumentType } from "../lib/documents";
@@ -219,6 +220,7 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
         <div className="header-actions">
           <Link className="workspace-link" href="/history" prefetch={false}>Historia</Link>
           <Link className="workspace-link" href="/profile" prefetch={false}>Profil</Link>
+          <Link className="workspace-link" href="/upload" prefetch={false}>Baza wiedzy</Link>
           <Link className="workspace-link" href="/dashboard">Podróże</Link>
           <ThemeSwitch />
           <button className="secondary" type="button" onClick={logout} disabled={leaving || generating || startingConversation}>
@@ -271,6 +273,9 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
               }
               return null;
             })}
+            {item.role === "assistant" && item.metadata?.knowledgeSources && (
+              <KnowledgeSources sources={item.metadata.knowledgeSources} />
+            )}
             {item.role === "assistant" && item.metadata?.vision && (
               <small className="model-caption">Model: {item.metadata.modelId || "API nie podało identyfikatora modelu"}</small>
             )}

@@ -1,5 +1,8 @@
 import { assistantInstructions } from "./assistant-persona.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { getChatModelId } from "../model.ts";
+import { createSearchKnowledgeTool } from "./search-knowledge-tool.ts";
+import { knowledgeNoAnswer, readKnowledgeAnswer, type KnowledgeCandidate, type KnowledgeSource } from "../knowledge-sources.ts";
 import { aktualnyCzas, czas, kalkulator, createDiagnosticsTool } from "./chat-tools.ts";
 import { createNotesTool } from "./notes-tool.ts";
 import { pogoda, swieta, waluty, wikipedia } from "./public-data-tools.ts";
@@ -134,7 +137,7 @@ export async function chatResponse(
 
   // Te zmienne są odczytywane wyłącznie przez serwer.
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  const model = process.env.OPENROUTER_MODEL?.trim();
+  const model = getChatModelId();
   const missing = [
     !apiKey && "OPENROUTER_API_KEY",
     !model && "OPENROUTER_MODEL",
@@ -190,6 +193,8 @@ export async function chatResponse(
     ));
     const tools = task.limitTools({
       web_search: openrouter.tools.webSearch({ maxResults: 3, engine: "native" }),
+      searchKnowledge: createSearchKnowledgeTool(task.signal,
+        messages.filter(({ role }) => role === "user").slice(-6).map((message) => messageText(message, "\n"))),
       aktualnyCzas,
       generujObraz: createImageTool(apiKey!, request.signal),
       czytajPdf: createPdfTool(documents.get(PDF_TYPE)),
@@ -258,9 +263,11 @@ export async function chatResponse(
       profileInstructions(profile ?? null);
     const toolsWithoutProfile = (Object.keys(tools) as ChatToolName[]).filter((name) => name !== "zapiszProfil");
     const toolsWithoutSearch = toolsWithoutProfile.filter((name) => name !== "web_search");
+    const toolsAfterKnowledge = toolsWithoutSearch.filter((name) => name !== "wikipedia");
     let summaryStep: number | undefined;
     let toolFailureStep: number | undefined;
     let hitStepLimit = false;
+    let knowledgeSearched = false;
     const result = streamText({
       model: trackedModel,
       tools,
@@ -290,7 +297,12 @@ export async function chatResponse(
           ].filter(Boolean).join("\n"),
         }] : undefined;
         if (!summarize) {
-          if (!plan) return zapiszProfil ? { activeTools: toolsWithoutProfile } : undefined;
+          if (!plan) {
+            if (steps.some((step) => step.toolCalls.some((call) => call.toolName === "searchKnowledge"))) {
+              return { activeTools: toolsAfterKnowledge };
+            }
+            return zapiszProfil ? { activeTools: toolsWithoutProfile } : undefined;
+          }
           if (plannedStep) return {
             messages: planMessages, activeTools: [plannedStep.tool], toolChoice: { type: "tool", toolName: plannedStep.tool },
           };
@@ -352,6 +364,10 @@ export async function chatResponse(
     let limitReported = false;
     const observations = new Set<string>();
     const invalidImageCalls = new Set<string>();
+    const knowledgeCandidates = new Map<string, KnowledgeCandidate>();
+    let knowledgeSources: KnowledgeSource[] = [];
+    let haveKnowledgeResult = false;
+    let knowledgeDraft = "";
 
     function reportModelFailure(error: unknown) {
       if (modelFailure) return;
@@ -420,6 +436,15 @@ export async function chatResponse(
       writeChatText(controller, "profile-saved", `Zapamiętałem — ${facts.join(", ")}.`);
     }
 
+    function finishKnowledgeAnswer(controller: TransformStreamDefaultController<ChatStreamPart>) {
+      const { text, sources } = readKnowledgeAnswer(knowledgeDraft, knowledgeCandidates);
+      knowledgeDraft = "";
+      knowledgeSources = sources;
+      const answer = sources.length || text.trimStart().startsWith(knowledgeNoAnswer) ? text
+        : knowledgeNoAnswer + ". Dodaj do bazy dokument, który zawiera odpowiedź na to pytanie.";
+      writeChatText(controller, "knowledge-answer", answer);
+    }
+
     const responseStream = result.stream.pipeThrough(new TransformStream<ChatStreamPart, ChatStreamPart>({
       transform(part, controller) {
         if (part.type === "tool-call" && part.invalid && part.toolName === "generujObraz") {
@@ -432,6 +457,10 @@ export async function chatResponse(
           return;
         }
         if (part.type === "start-step") startedSteps++;
+        if (part.type === "tool-call" && !part.invalid && part.toolName === "searchKnowledge") {
+          knowledgeSearched = true;
+          reportProfileSave(controller);
+        }
         if (shippingResult && startedSteps > shippingResult.step) {
           if (part.type === "text-start" || part.type === "text-delta" || part.type === "text-end") {
             shippingSummaryText.push(part);
@@ -447,6 +476,21 @@ export async function chatResponse(
               if (startedSteps === summaryStep) finalStepHasText = true;
             }
             shippingSummaryText.length = 0;
+          }
+        }
+        // Odpowiedź z bazy czeka na zweryfikowanie oznaczeń źródeł z bieżącego wyszukiwania.
+        if (haveKnowledgeResult) {
+          if (part.type === "text-start" || part.type === "text-end") return;
+          if (part.type === "text-delta") {
+            knowledgeDraft += part.text;
+            return;
+          }
+          if (part.type === "finish-step") {
+            if (part.finishReason === "stop" && !finalStepFailed && !task.failure) {
+              finishKnowledgeAnswer(controller);
+              if (startedSteps === summaryStep) finalStepHasText = true;
+            }
+            knowledgeDraft = "";
           }
         }
         if (part.type === "text-delta" && part.text.trim()) {
@@ -466,6 +510,10 @@ export async function chatResponse(
           return;
         }
         if (part.type === "tool-result" && !part.dynamic && !part.preliminary) {
+          if (part.toolName === "searchKnowledge") {
+            haveKnowledgeResult = true;
+            for (const fragment of part.output.fragments) knowledgeCandidates.set(fragment.reference, fragment);
+          }
           if (shippingRequest && task.executed.has(part.toolCallId)) {
             if ((part.toolName === "aktualnyCzas" || part.toolName === "czas") && "data" in part.output && !shippingClockStep) {
               shippingClockStep = startedSteps;
@@ -492,7 +540,7 @@ export async function chatResponse(
         }
         if (part.type === "finish") {
           reportStop(controller);
-          const question = askAboutCommerce && part.finishReason === "stop" && !modelFailure && !task.failure && !request.signal.aborted
+          const question = askAboutCommerce && !knowledgeSearched && part.finishReason === "stop" && !modelFailure && !task.failure && !request.signal.aborted
             ? nextCommerceQuestion(profile ?? null, profileSaved ? proposedProfile : null, askedCommerceFields)
             : undefined;
           reportProfileSave(controller);
@@ -548,8 +596,10 @@ export async function chatResponse(
         }
         if (part.type === "finish-step") return { modelId: modelResponses.shift()?.modelId ?? null, vision };
         if (part.type === "finish" || part.type === "abort" || (part.type === "text-end" && part.id === "agent-step-limit")) {
-          return { statistics: { steps: modelCalls,
-            toolCalls: task.count(), elapsedMs: task.elapsedMs() } };
+          return {
+            statistics: { steps: modelCalls, toolCalls: task.count(), elapsedMs: task.elapsedMs() },
+            ...(part.type === "finish" && knowledgeSources.length > 0 && { knowledgeSources }),
+          };
         }
         if (part.type === "source" && part.sourceType === "url") {
           const toolRetrievedAt = part.providerMetadata?.laba?.toolRetrievedAt;

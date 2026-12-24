@@ -409,6 +409,20 @@ button.prompt-suggestion {
   white-space: normal;
 }
 
+.knowledge-sources ul { list-style: none; padding: 0; }
+.knowledge-sources li { display: grid; gap: 4px; padding: 9px 0; }
+.knowledge-sources li + li { border-top: 1px solid var(--line); }
+.knowledge-source-score { color: var(--muted); font-size: .875rem; }
+.knowledge-sources summary { width: fit-content; padding: 4px 0; color: var(--accent-ink); cursor: pointer; }
+.knowledge-sources details p {
+  margin: 4px 0 0;
+  padding: 9px 12px;
+  border-inline-start: 2px solid var(--control-line);
+  background: var(--surface-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .model-caption { display: block; margin-top: 8px; white-space: normal; }
 .model-caption, .sources small, .status { color: var(--muted); }
 
@@ -513,6 +527,23 @@ button.prompt-suggestion {
 .profile-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .profile-actions .secondary:enabled { color: var(--error-ink); }
 .profile-clear { border-top: 1px solid var(--line); padding-top: 14px; }
+
+.upload-workspace { width: min(100%, 780px); }
+.upload-form { display: grid; gap: 8px; padding-top: 0; }
+.upload-form label { font-weight: 650; }
+.upload-form label:not(:first-child) { margin-top: 8px; }
+.upload-form textarea { min-height: 16rem; }
+.upload-form p { margin: 0; }
+.upload-count { justify-self: end; font-size: .875rem; }
+.upload-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 8px; }
+.upload-documents { padding: clamp(16px, 4vw, 32px); padding-top: 0; }
+.upload-documents h2 { margin: 0 0 12px; font-size: 1.15rem; }
+.upload-document-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 12px; }
+.upload-document-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px; }
+.upload-document-list li + li { border-top: 1px solid var(--line); }
+.upload-document-title { overflow-wrap: anywhere; }
+.upload-document-details { display: flex; flex-wrap: wrap; gap: 3px 12px; color: var(--muted); font-size: .875rem; }
+.upload-document-list button:enabled { color: var(--error-ink); }
 
 .travel-workspace { width: min(100%, 1080px); padding-bottom: 32px; }
 .travel-nav, .travel-destination {

@@ -1,6 +1,8 @@
 import "server-only";
 import { createClient } from "@supabase/supabase-js";
 import type { ChatMessage } from "./chat.ts";
+import type { KnowledgeDocument } from "./knowledge-base.ts";
+import { packKnowledgeAnswer, unpackKnowledgeAnswer, type KnowledgeSource } from "./knowledge-sources.ts";
 import { isGeneratedImage } from "./images.ts";
 import { generateConversationTitle } from "./server/conversation-title.ts";
 import { isCommercePreference, sanitizeUserProfile, type ProfileEdit, type UserProfile } from "./server/user-profile.ts";
@@ -32,6 +34,30 @@ type Message = {
 type Database = {
   public: {
     Tables: {
+      documents: {
+        Row: { id: string | number; title: string; created_at: string };
+        Insert: { title: string };
+        Update: { title?: string };
+        Relationships: [];
+      };
+      chunks: {
+        Row: { id: string | number; document_id: string | number; chunk_index: number; content: string; embedding: string | null };
+        Insert: { document_id: string; chunk_index: number; content: string; embedding: string };
+        Update: { embedding?: string };
+        Relationships: [{
+          foreignKeyName: "chunks_document_id_fkey";
+          columns: ["document_id"];
+          isOneToOne: false;
+          referencedRelation: "documents";
+          referencedColumns: ["id"];
+        }];
+      };
+      knowledge_upload_chunks: {
+        Row: { upload_id: string; chunk_index: number; content: string; embedding: string };
+        Insert: { upload_id: string; chunk_index: number; content: string; embedding: string };
+        Update: Record<never, never>;
+        Relationships: [];
+      };
       user_profiles: {
         Row: { name: string | null; preferences: unknown };
         Insert: { name?: string | null; preferences?: Record<string, string> };
@@ -54,6 +80,15 @@ type Database = {
     };
     Views: Record<string, never>;
     Functions: {
+      match_chunks: {
+        Args: { query_embedding: string; match_count: number | null };
+        Returns: { id: string | number; document_id: string | number; title: string; content: string; similarity: number }[];
+      };
+      commit_knowledge_upload: {
+        Args: { p_upload_id: string; p_title: string; p_expected_ids: string[]; p_chunk_count: number };
+        Returns: boolean;
+      };
+      delete_knowledge_document: { Args: { p_id: string }; Returns: boolean };
       save_chat_turn: {
         Args: {
           p_conversation_id: string;
@@ -78,6 +113,213 @@ function supabase() {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     global: { fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }) },
   });
+}
+
+export async function loadKnowledgeDocumentOpenings(signal: AbortSignal) {
+  const db = supabase();
+  const documents: { id: string; title: string; opening: string }[] = [];
+  let before: string | undefined;
+  while (true) {
+    const query = db.from("documents").select("id::text, title, chunks(content)")
+      .eq("chunks.chunk_index", 0).order("id", { ascending: false }).limit(100).abortSignal(signal);
+    const { data, error, status } = await (before ? query.lt("id", before) : query);
+    if (error) {
+      logDatabaseError("load_knowledge_document_openings", status, error);
+      throw new Error("Nie udało się potwierdzić nazw firm w dokumentach");
+    }
+    documents.push(...data.map(({ id, title, chunks }) => ({ id, title, opening: chunks[0]?.content ?? "" })));
+    if (data.length < 100) return documents;
+    before = data[data.length - 1].id;
+  }
+}
+
+export async function matchKnowledgeChunks(embedding: number[], signal: AbortSignal, documentIds?: string[]) {
+  if (documentIds?.length === 0) return [];
+  // Przy wyszukiwaniu firmy filtr dokumentów musi zadziałać przed ograniczeniem do trzech wyników.
+  const query = supabase().rpc("match_chunks", {
+    query_embedding: JSON.stringify(embedding),
+    match_count: documentIds ? null : 3,
+  }).select("id::text, document_id::text, title, content, similarity");
+  const { data, error, status } = await (documentIds
+    ? query.in("document_id", documentIds).order("similarity", { ascending: false }).limit(3)
+    : query).abortSignal(signal);
+  if (error) {
+    logDatabaseError("match_chunks", status, error);
+    throw new Error("Nie udało się odczytać fragmentów bazy wiedzy");
+  }
+  return data.map(({ id, document_id, title, content, similarity }) =>
+    ({ chunkId: id, documentId: document_id, title, content, similarity }));
+}
+
+export async function fillMissingKnowledgeEmbeddings(embed: (values: string[]) => Promise<number[][]>, signal: AbortSignal) {
+  const db = supabase();
+  const querySignal = () => AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+
+  while (true) {
+    signal.throwIfAborted();
+    const { data: missing, error, status } = await db.from("chunks").select("id::text, content")
+      .is("embedding", null).order("id").limit(48).abortSignal(querySignal());
+    if (error) {
+      logDatabaseError("list_missing_knowledge_embeddings", status, error);
+      throw new Error("Nie udało się odczytać fragmentów bez embeddingów");
+    }
+    if (missing.length === 0) return;
+
+    const embeddings = await embed(missing.map(({ content }) => content));
+    for (let offset = 0; offset < missing.length; offset += 8) {
+      const updates = await Promise.all(missing.slice(offset, offset + 8).map(({ id }, index) =>
+        db.from("chunks").update({ embedding: JSON.stringify(embeddings[offset + index]) })
+          .eq("id", id).is("embedding", null).abortSignal(querySignal())));
+      const failed = updates.find((update) => update.error);
+      if (failed?.error) {
+        logDatabaseError("fill_missing_knowledge_embedding", failed.status, failed.error);
+        throw new Error("Nie udało się zapisać zaległych embeddingów");
+      }
+    }
+  }
+}
+
+class KnowledgeUploadSetupError extends Error {
+  name = "KnowledgeUploadSetupError";
+}
+
+function knowledgeDatabaseError(operation: string, status: number, error: { code: string; message: string }) {
+  logDatabaseError(operation, status, error);
+  if (["PGRST202", "PGRST205", "42P01", "42883"].includes(error.code)) {
+    return new KnowledgeUploadSetupError();
+  }
+  return new Error("Operacja na bazie wiedzy nie powiodła się");
+}
+
+export async function listKnowledgeDocuments(): Promise<KnowledgeDocument[]> {
+  const db = supabase();
+  const signal = AbortSignal.timeout(8_000);
+  const documents: KnowledgeDocument[] = [];
+  let before: string | undefined;
+  while (true) {
+    const query = db.from("documents").select("id::text, title, created_at, chunks(count)")
+      .order("id", { ascending: false }).limit(100).abortSignal(signal);
+    const { data, error, status } = await (before ? query.lt("id", before) : query);
+    if (error) throw knowledgeDatabaseError("list_knowledge_documents", status, error);
+
+    documents.push(...data.map(({ id, title, created_at, chunks }) => ({
+      id, title, createdAt: created_at, chunkCount: chunks[0]?.count ?? 0,
+    })));
+    if (data.length < 100) return documents.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    before = data[data.length - 1].id;
+  }
+}
+
+export async function findKnowledgeDocumentIds(title: string, signal: AbortSignal) {
+  const db = supabase();
+  const ids: string[] = [];
+  const querySignal = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+  while (true) {
+    const query = db.from("documents").select("id::text").eq("title", title).order("id")
+      .limit(100).abortSignal(querySignal);
+    const { data, error, status } = await (ids.length ? query.gt("id", ids[ids.length - 1]) : query);
+    if (error) throw knowledgeDatabaseError("find_knowledge_documents", status, error);
+    ids.push(...data.map(({ id }) => id));
+    if (data.length < 100) return ids;
+  }
+}
+
+export async function hasKnowledgeUploadStorage(signal: AbortSignal) {
+  const { error, status } = await supabase().from("knowledge_upload_chunks").select("upload_id")
+    .limit(1).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(8_000)]));
+  if (error && ["PGRST205", "42P01"].includes(error.code)) return false;
+  if (error) throw knowledgeDatabaseError("check_knowledge_upload_storage", status, error);
+  return true;
+}
+
+type EmbeddedKnowledgeChunk = { content: string; embedding: number[] };
+
+function knowledgeChunkRows(chunks: EmbeddedKnowledgeChunk[], offset: number) {
+  return chunks.slice(offset, offset + 100).map(({ content, embedding }, index) => ({
+    chunk_index: offset + index,
+    content,
+    embedding: JSON.stringify(embedding),
+  }));
+}
+
+export async function saveNewKnowledgeDocument(title: string, chunks: EmbeddedKnowledgeChunk[], signal: AbortSignal) {
+  // Obsługa nowych tytułów w bazie, w której migracja nie została jeszcze uruchomiona.
+  if ((await findKnowledgeDocumentIds(title, signal)).length !== 0) return "conflict";
+  signal.throwIfAborted();
+
+  const db = supabase();
+  const { data: document, error, status } = await db.from("documents").insert({ title })
+    .select("id::text").abortSignal(AbortSignal.timeout(8_000)).single();
+  if (error) throw knowledgeDatabaseError("insert_knowledge_document", status, error);
+
+  let saved = false;
+  try {
+    for (let offset = 0; offset < chunks.length; offset += 100) {
+      signal.throwIfAborted();
+      const rows = knowledgeChunkRows(chunks, offset).map((chunk) => ({ document_id: document.id, ...chunk }));
+      const { error, status } = await db.from("chunks").insert(rows).abortSignal(AbortSignal.timeout(8_000));
+      if (error) throw knowledgeDatabaseError("insert_knowledge_chunks", status, error);
+    }
+
+    const ids = await findKnowledgeDocumentIds(title, signal);
+    if (ids.length !== 1 || ids[0] !== document.id) return "conflict";
+    saved = true;
+    return "saved";
+  } finally {
+    if (!saved) {
+      const fragments = await db.from("chunks").delete().eq("document_id", document.id)
+        .abortSignal(AbortSignal.timeout(8_000));
+      if (fragments.error) logDatabaseError("delete_incomplete_knowledge_chunks", fragments.status, fragments.error);
+
+      const deleted = await db.from("documents").delete().eq("id", document.id)
+        .abortSignal(AbortSignal.timeout(8_000));
+      if (deleted.error) throw knowledgeDatabaseError("delete_incomplete_knowledge_document", deleted.status, deleted.error);
+    }
+  }
+}
+
+export async function saveKnowledgeDocument(
+  title: string,
+  chunks: EmbeddedKnowledgeChunk[],
+  replaceIds: string[],
+  signal: AbortSignal,
+) {
+  const uploadId = crypto.randomUUID();
+  const db = supabase();
+  let committed = false;
+  try {
+    // Mniejsze zapisy do tabeli roboczej nie zmieniają widocznych dokumentów.
+    for (let offset = 0; offset < chunks.length; offset += 100) {
+      signal.throwIfAborted();
+      const rows = knowledgeChunkRows(chunks, offset).map((chunk) => ({ upload_id: uploadId, ...chunk }));
+      const { error, status } = await db.from("knowledge_upload_chunks").insert(rows)
+        .abortSignal(AbortSignal.timeout(8_000));
+      if (error) throw knowledgeDatabaseError("stage_knowledge_chunks", status, error);
+    }
+
+    signal.throwIfAborted();
+    const { data, error, status } = await db.rpc("commit_knowledge_upload", {
+      p_upload_id: uploadId, p_title: title, p_expected_ids: replaceIds, p_chunk_count: chunks.length,
+    }).abortSignal(AbortSignal.timeout(12_000));
+    if (error) throw knowledgeDatabaseError("commit_knowledge_upload", status, error);
+    if (data === false) return "conflict";
+    if (data !== true) throw new Error("Brak potwierdzenia zapisu dokumentu");
+    committed = true;
+    return "saved";
+  } finally {
+    if (!committed) {
+      const { error, status } = await db.from("knowledge_upload_chunks").delete().eq("upload_id", uploadId)
+        .abortSignal(AbortSignal.timeout(8_000));
+      if (error) logDatabaseError("delete_staged_knowledge_chunks", status, error);
+    }
+  }
+}
+
+export async function deleteKnowledgeDocument(id: string) {
+  const { data, error, status } = await supabase().rpc("delete_knowledge_document", { p_id: id })
+    .abortSignal(AbortSignal.timeout(8_000));
+  if (error) throw knowledgeDatabaseError("delete_knowledge_document", status, error);
+  return data === true;
 }
 
 export async function loadStoredUserProfile(signal?: AbortSignal) {
@@ -191,7 +433,9 @@ export async function saveChatTurn(conversationId: string, user: ChatMessage, as
     p_message_id: user.id,
     p_title: title,
     p_user_content: userContent,
-    p_assistant_content: assistantContent,
+    p_assistant_content: assistant.metadata?.usedTools?.includes("searchKnowledge")
+      ? packKnowledgeAnswer(assistantContent, assistant.metadata.knowledgeSources ?? [])
+      : assistantContent,
   }).abortSignal(AbortSignal.timeout(8_000));
   if (error) {
     logDatabaseError("save_chat_turn", status, error);
@@ -266,10 +510,39 @@ export async function loadConversation(chatKey?: string) {
       logDatabaseError("messages", messageStatus, messageError);
       throw new Error("Nie udało się wczytać wiadomości z Supabase");
     }
-    messages.push(...data.map(({ id, turn_key, role, content }): ChatMessage => ({
-      id: turn_key ?? id, role, parts: [{ type: "text", text: content }],
-    })));
-    if (data.length < pageSize) return { id: conversation.chat_key, messages };
+    messages.push(...data.map(({ id, turn_key, role, content }): ChatMessage => {
+      const knowledge = role === "assistant" ? unpackKnowledgeAnswer(content) : null;
+      return {
+        id: turn_key ?? id, role, parts: [{ type: "text", text: knowledge?.text ?? content }],
+        ...(knowledge && { metadata: {
+          usedTools: ["searchKnowledge"],
+          knowledgeSources: knowledge.refs.map((ref) => ({ ...ref, content: null })),
+        } }),
+      };
+    }));
+    if (data.length < pageSize) break;
     position = data[data.length - 1].position;
   }
+
+  await loadKnowledgeSourceContent(db, messages);
+  return { id: conversation.chat_key, messages };
+}
+
+async function loadKnowledgeSourceContent(db: ReturnType<typeof supabase>, messages: ChatMessage[]) {
+  const sources: KnowledgeSource[] = messages.flatMap(({ metadata }) => metadata?.knowledgeSources ?? []);
+  const ids = [...new Set(sources.map(({ chunkId }) => chunkId))];
+  if (!ids.length) return;
+
+  const contents = new Map<string, string>();
+  const signal = AbortSignal.timeout(5_000);
+  for (let offset = 0; offset < ids.length; offset += 50) {
+    const { data, error, status } = await db.from("chunks").select("id::text, content")
+      .in("id", ids.slice(offset, offset + 50)).abortSignal(signal);
+    if (error) {
+      logDatabaseError("load_knowledge_source_content", status, error);
+      break;
+    }
+    for (const { id, content } of data) contents.set(id, content);
+  }
+  for (const source of sources) source.content = contents.get(source.chunkId) ?? null;
 }

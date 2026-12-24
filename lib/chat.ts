@@ -1,3 +1,4 @@
+import type { KnowledgeSource } from "./knowledge-sources.ts";
 import type { UIMessage } from "ai";
 import { DOCUMENT_TYPES } from "./documents.ts";
 
@@ -10,6 +11,7 @@ export function conversationHref(id: string) {
 
 export const chatToolLabels = {
   web_search: "🔎 wyszukiwanie",
+  searchKnowledge: "📚 baza wiedzy",
   aktualnyCzas: "🕒 aktualnyCzas",
   generujObraz: "🎨 generujObraz",
   czytajPdf: "📄 PDF",
@@ -34,6 +36,7 @@ export type ChatMessage = UIMessage<{
   statistics?: { steps: number; toolCalls: number; elapsedMs: number };
   interrupted?: boolean; partialResults?: string[];
   persisted?: true;
+  knowledgeSources?: KnowledgeSource[];
 }>;
 
 export function markChatInterrupted(messages: ChatMessage[], response: ChatMessage): ChatMessage[] {
@@ -51,16 +54,21 @@ export function prepareAgentMessages(messages: ChatMessage[]): ChatMessage[] {
       if (part.type === "file" && DOCUMENT_TYPES.includes(part.mediaType)) lastDocuments.set(part.mediaType, message.id);
     }
   }
-  return messages.filter(({ metadata, parts }) => !metadata?.interrupted || parts.length > 0).map((message) => ({ ...message, parts: message.parts.map((part) => {
-    if (part.type === "file" && DOCUMENT_TYPES.includes(part.mediaType) && lastDocuments.get(part.mediaType) !== message.id) {
-      return { type: "text", text: `Wcześniejszy załącznik: ${part.filename ?? "dokument"}` };
-    }
-    if ((part.type === "tool-generujObraz" || (part.type === "dynamic-tool" && part.toolName === "generujObraz")) &&
-      part.state === "output-available") return { ...part, output: "obraz wygenerowany" };
-    if ((part.type === "tool-arkusze" || (part.type === "dynamic-tool" && part.toolName === "arkusze")) &&
-      part.state === "output-available") return { ...part, output: "wynik operacji na arkuszu" };
-    if ((part.type === "tool-czytajPdf" || (part.type === "dynamic-tool" && part.toolName === "czytajPdf")) &&
-      part.state === "output-available") return { ...part, output: "wynik odczytu PDF" };
-    return part;
-  }) }));
+  return messages.filter(({ metadata, parts }) => !metadata?.interrupted || parts.length > 0).map((message) => ({
+    ...message,
+    ...(message.metadata?.knowledgeSources && { metadata: { ...message.metadata, knowledgeSources: undefined } }),
+    parts: message.parts.filter((part) => part.type !== "tool-searchKnowledge" &&
+      !(part.type === "dynamic-tool" && part.toolName === "searchKnowledge")).map((part) => {
+      if (part.type === "file" && DOCUMENT_TYPES.includes(part.mediaType) && lastDocuments.get(part.mediaType) !== message.id) {
+        return { type: "text", text: `Wcześniejszy załącznik: ${part.filename ?? "dokument"}` };
+      }
+      if ((part.type === "tool-generujObraz" || (part.type === "dynamic-tool" && part.toolName === "generujObraz")) &&
+        part.state === "output-available") return { ...part, output: "obraz wygenerowany" };
+      if ((part.type === "tool-arkusze" || (part.type === "dynamic-tool" && part.toolName === "arkusze")) &&
+        part.state === "output-available") return { ...part, output: "wynik operacji na arkuszu" };
+      if ((part.type === "tool-czytajPdf" || (part.type === "dynamic-tool" && part.toolName === "czytajPdf")) &&
+        part.state === "output-available") return { ...part, output: "wynik odczytu PDF" };
+      return part;
+    }),
+  }));
 }
