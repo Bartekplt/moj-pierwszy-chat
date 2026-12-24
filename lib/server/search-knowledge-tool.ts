@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ChatToolError } from "./chat-task.ts";
 import { isKnowledgeSourceEligible } from "../knowledge-sources.ts";
 import { documentKnowledgeCompany, resolveKnowledgeCompany, sameKnowledgeCompany } from "./knowledge-companies.ts";
+import { productPriceSearchQuery } from "./knowledge-search-queries.ts";
 
 export function createSearchKnowledgeTool(signal: AbortSignal, userTurns: string[]) {
   let nextReference = 1;
@@ -33,19 +34,28 @@ export function createSearchKnowledgeTool(signal: AbortSignal, userTurns: string
         if (allowed?.length === 0) return { company, fragments: [] };
 
         stage = "load_embedding";
-        const { embedKnowledgeQuestion } = await import("./knowledge-embeddings.ts");
+        const { embedKnowledgeQuestion, createKnowledgeEmbedder } = await import("./knowledge-embeddings.ts");
         if (typeof embedKnowledgeQuestion !== "function") throw new Error("MissingEmbeddingExport");
         stage = "embedding";
-        const embedding = await embedKnowledgeQuestion(question, searchSignal);
+        const priceQuery = productPriceSearchQuery(userTurns.at(-1) ?? "", company);
+        const embeddings = priceQuery
+          ? await createKnowledgeEmbedder(searchSignal)([question, priceQuery])
+          : [await embedKnowledgeQuestion(question, searchSignal)];
         stage = "search";
-        const matches = await matchKnowledgeChunks(embedding, searchSignal, allowed);
+        const batches = await Promise.all(embeddings.map((embedding) => matchKnowledgeChunks(embedding, searchSignal, allowed)));
+        const matches = batches.flat()
+          .filter(({ documentId, similarity }) => (!allowed || allowed.includes(documentId)) && isKnowledgeSourceEligible(similarity))
+          .sort((left, right) => right.similarity - left.similarity);
+        const selected = new Map<string, (typeof matches)[number]>();
+        for (const match of matches) {
+          if (!selected.has(match.chunkId)) selected.set(match.chunkId, match);
+          if (selected.size === 3) break;
+        }
         return {
           company: company ?? null,
-          fragments: matches
-            .filter(({ documentId, similarity }) => (!allowed || allowed.includes(documentId)) && isKnowledgeSourceEligible(similarity))
-            .map(({ documentId, ...match }) => ({
-              ...match, company: provenance.get(documentId) ?? null, reference: "K" + nextReference++,
-            })),
+          fragments: [...selected.values()].map(({ documentId, ...match }) => ({
+            ...match, company: provenance.get(documentId) ?? null, reference: "K" + nextReference++,
+          })),
         };
       } catch (error) {
         searchSignal.throwIfAborted();
