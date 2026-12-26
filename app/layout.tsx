@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
+import SessionScreen from "./session-screen";
 import { initializeTheme } from "./theme";
 import "./globals.css";
 
@@ -21,7 +22,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <head>
         <script dangerouslySetInnerHTML={{ __html: initializeTheme }} />
       </head>
-      <body className={dmSans.variable}>{children}</body>
+      <body className={dmSans.variable}>
+        <SessionScreen />
+        {children}
+      </body>
     </html>
   );
 }

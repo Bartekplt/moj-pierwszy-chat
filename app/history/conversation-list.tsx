@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { conversationHref } from "../../lib/chat";
+import { conversationHref, conversationNotFound } from "../../lib/chat";
 
 type Conversation = { id: string; title: string; createdAt: string; dateLabel: string; messageLabel: string };
 
@@ -36,6 +36,7 @@ export default function ConversationList({ conversations }: { conversations: Con
     setError("");
     setPending(true);
     const removed = new Set<string>();
+    let missing = false;
     try {
       const batchSize = 4;
       for (let offset = 0; offset < ids.length; offset += batchSize) {
@@ -50,6 +51,7 @@ export default function ConversationList({ conversations }: { conversations: Con
         results.forEach((status, index) => {
           if (status === 204) removed.add(batch[index]);
         });
+        if (results.includes(404)) missing = true;
         if (results.includes(401)) {
           window.location.replace("/");
           return;
@@ -64,7 +66,7 @@ export default function ConversationList({ conversations }: { conversations: Con
       const failedCount = ids.length - removed.size;
       if (failedCount) setError(title === undefined
         ? `Nie udało się usunąć ${failedCount} z ${ids.length} zaznaczonych rozmów. Spróbuj ponownie.`
-        : "Nie udało się usunąć rozmowy. Spróbuj ponownie.");
+        : missing ? conversationNotFound : "Nie udało się usunąć rozmowy. Spróbuj ponownie.");
     } finally {
       setPending(false);
     }

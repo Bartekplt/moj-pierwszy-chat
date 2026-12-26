@@ -4,20 +4,19 @@ import test from "node:test";
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { POST } from "../app/api/agent/route.ts";
-import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
+import { cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
 import { stubChatPersistence } from "./stub-chat-persistence.mjs";
 
 // Testy nie wczytują plików .env i nigdy nie korzystają z prawdziwego klucza.
 process.env.OPENROUTER_API_KEY = "";
 process.env.OPENROUTER_MODEL = "";
 process.env.NODE_ENV = "test";
-process.env.CHAT_PASSWORD = "test-only-password";
-process.env.SESSION_SECRET = "test-only-session-secret-with-at-least-32-characters";
+await initializeAuth();
 globalThis.fetch = async () => { throw new Error("Połączenia sieciowe są zabronione w testach"); };
 
 const authHeaders = () => ({
   "Content-Type": "application/json", "Origin": "http://localhost",
-  "Cookie": `${SESSION_COOKIE}=${createSession()}`,
+  "Cookie": cookieForSession(),
 });
 
 const chatBody = { mode: "chat", conversationId: randomUUID() };

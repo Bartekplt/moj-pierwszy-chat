@@ -1,3 +1,5 @@
+html[data-protected-screen-hidden] body { visibility: hidden; }
+
 :root {
   color-scheme: light dark;
   --canvas: light-dark(#f6f1e7, #1c1d16);
@@ -52,14 +54,6 @@ a:hover { color: var(--accent-hover); }
   width: min(100%, 960px);
   margin-inline: auto;
   padding: clamp(18px, 3vh, 32px) var(--page-gutter) max(14px, env(safe-area-inset-bottom));
-}
-
-.workspace-chat {
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
-  height: 100dvh;
-  min-height: min-content;
 }
 
 .chat-header, .brand {
@@ -203,6 +197,23 @@ a:hover { color: var(--accent-hover); }
   color: var(--muted);
   font-size: .9375rem;
 }
+
+.profile-onboarding {
+  min-height: 0;
+  max-width: 46ch;
+  padding-block: 12px 24px;
+}
+
+.profile-onboarding form {
+  display: grid;
+  width: 100%;
+  gap: 12px;
+  margin-top: 20px;
+  text-align: left;
+}
+
+.profile-onboarding button { justify-self: start; }
+.conversation-empty .onboarding-status { margin-top: 12px; }
 
 .message {
   width: fit-content;
@@ -454,6 +465,9 @@ button.prompt-suggestion {
 }
 .login-form h2 { margin: 0 0 14px; font-size: 1.25rem; letter-spacing: -.025em; }
 .login-fields { grid-template-columns: minmax(0, 1fr); }
+.google-login { margin-top: 12px; }
+.google-login button { width: 100%; }
+
 .login .error { margin-bottom: 0; }
 
 .analysis-panel { padding: clamp(16px, 4vw, 32px); overflow-wrap: anywhere; }

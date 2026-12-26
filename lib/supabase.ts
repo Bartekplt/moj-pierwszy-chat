@@ -1,17 +1,17 @@
 import "server-only";
-import { createClient } from "@supabase/supabase-js";
 import type { ChatMessage } from "./chat.ts";
 import type { KnowledgeDocument } from "./knowledge-base.ts";
 import { packKnowledgeAnswer, unpackKnowledgeAnswer, type KnowledgeSource } from "./knowledge-sources.ts";
 import { isGeneratedImage } from "./images.ts";
+import type { UserDatabase } from "./server/auth.ts";
 import { generateConversationTitle } from "./server/conversation-title.ts";
-import { isCommercePreference, sanitizeUserProfile, type ProfileEdit, type UserProfile } from "./server/user-profile.ts";
+import { isCommercePreference, isEmptyStoredProfile, sanitizeUserProfile, type ProfileEdit, type UserProfile } from "./server/user-profile.ts";
 
 function logDatabaseError(operation: string, status: number, error: { code: string; message: string }) {
   const { code, message } = error;
   const signature = code === "42883"
     ? message.match(/^operator does not exist: (?:uuid|text|character varying|bigint|integer) [=><] (?:uuid|text|character varying|bigint|integer)$/)?.[0]
-      ?? message.match(/^function (?:public\.|pg_catalog\.)?(?:save_chat_turn|hashtextextended|pg_advisory_xact_lock|gen_random_uuid)\([a-z ,]*\) does not exist$/)?.[0]
+      ?? message.match(/^function (?:public\.|pg_catalog\.)?(?:match_chunks|commit_knowledge_upload|delete_knowledge_document)\([a-z ,]*\) does not exist$/)?.[0]
     : undefined;
   console.error("Błąd Supabase", {
     operation,
@@ -26,12 +26,12 @@ type Message = {
   id: string | number;
   created_at: string;
   conversation_id: string | number;
-  position: number;
+  position: number | string;
   role: "user" | "assistant";
   content: string;
   turn_key: string | null;
 };
-type Database = {
+export type Database = {
   public: {
     Tables: {
       documents: {
@@ -64,10 +64,10 @@ type Database = {
         Update: { name?: string | null; preferences?: Record<string, unknown> };
         Relationships: [];
       };
-      conversations: { Row: Conversation; Insert: Partial<Conversation>; Update: Partial<Conversation>; Relationships: [] };
+      conversations: { Row: Conversation; Insert: { chat_key: string; title: string | null }; Update: { title?: string }; Relationships: [] };
       messages: {
         Row: Message;
-        Insert: Partial<Message>;
+        Insert: Pick<Message, "conversation_id" | "position" | "role" | "content" | "turn_key">;
         Update: Partial<Message>;
         Relationships: [{
           foreignKeyName: "messages_conversation_id_fkey";
@@ -89,38 +89,15 @@ type Database = {
         Returns: boolean;
       };
       delete_knowledge_document: { Args: { p_id: string }; Returns: boolean };
-      save_chat_turn: {
-        Args: {
-          p_conversation_id: string;
-          p_message_id: string;
-          p_title: string | null;
-          p_user_content: string;
-          p_assistant_content: string;
-        };
-        Returns: boolean;
-      };
-      delete_chat_conversation: { Args: { p_conversation_id: string }; Returns: boolean };
-      save_user_profile: { Args: { p_name: string | null; p_preferences: Record<string, string> }; Returns: boolean };
     };
   };
 };
 
-function supabase() {
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_SECRET_KEY?.trim();
-  if (!url || !key) throw new Error("Brak konfiguracji Supabase");
-  return createClient<Database>(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-    global: { fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }) },
-  });
-}
-
-export async function loadKnowledgeDocumentOpenings(signal: AbortSignal) {
-  const db = supabase();
+export async function loadKnowledgeDocumentOpenings(db: UserDatabase, signal: AbortSignal) {
   const documents: { id: string; title: string; opening: string }[] = [];
   let before: string | undefined;
   while (true) {
-    const query = db.from("documents").select("id::text, title, chunks(content)")
+    const query = db.from("documents").select("id::text, title, chunks!chunks_document_id_fkey(content)")
       .eq("chunks.chunk_index", 0).order("id", { ascending: false }).limit(100).abortSignal(signal);
     const { data, error, status } = await (before ? query.lt("id", before) : query);
     if (error) {
@@ -133,10 +110,10 @@ export async function loadKnowledgeDocumentOpenings(signal: AbortSignal) {
   }
 }
 
-export async function matchKnowledgeChunks(embedding: number[], signal: AbortSignal, documentIds?: string[]) {
+export async function matchKnowledgeChunks(db: UserDatabase, embedding: number[], signal: AbortSignal, documentIds?: string[]) {
   if (documentIds?.length === 0) return [];
   // Przy wyszukiwaniu firmy filtr dokumentów musi zadziałać przed ograniczeniem do trzech wyników.
-  const query = supabase().rpc("match_chunks", {
+  const query = db.rpc("match_chunks", {
     query_embedding: JSON.stringify(embedding),
     match_count: documentIds ? null : 3,
   }).select("id::text, document_id::text, title, content, similarity");
@@ -151,8 +128,7 @@ export async function matchKnowledgeChunks(embedding: number[], signal: AbortSig
     ({ chunkId: id, documentId: document_id, title, content, similarity }));
 }
 
-export async function fillMissingKnowledgeEmbeddings(embed: (values: string[]) => Promise<number[][]>, signal: AbortSignal) {
-  const db = supabase();
+export async function fillMissingKnowledgeEmbeddings(db: UserDatabase, embed: (values: string[]) => Promise<number[][]>, signal: AbortSignal) {
   const querySignal = () => AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
 
   while (true) {
@@ -191,13 +167,12 @@ function knowledgeDatabaseError(operation: string, status: number, error: { code
   return new Error("Operacja na bazie wiedzy nie powiodła się");
 }
 
-export async function listKnowledgeDocuments(): Promise<KnowledgeDocument[]> {
-  const db = supabase();
+export async function listKnowledgeDocuments(db: UserDatabase): Promise<KnowledgeDocument[]> {
   const signal = AbortSignal.timeout(8_000);
   const documents: KnowledgeDocument[] = [];
   let before: string | undefined;
   while (true) {
-    const query = db.from("documents").select("id::text, title, created_at, chunks(count)")
+    const query = db.from("documents").select("id::text, title, created_at, chunks!chunks_document_id_fkey(count)")
       .order("id", { ascending: false }).limit(100).abortSignal(signal);
     const { data, error, status } = await (before ? query.lt("id", before) : query);
     if (error) throw knowledgeDatabaseError("list_knowledge_documents", status, error);
@@ -210,8 +185,7 @@ export async function listKnowledgeDocuments(): Promise<KnowledgeDocument[]> {
   }
 }
 
-export async function findKnowledgeDocumentIds(title: string, signal: AbortSignal) {
-  const db = supabase();
+export async function findKnowledgeDocumentIds(db: UserDatabase, title: string, signal: AbortSignal) {
   const ids: string[] = [];
   const querySignal = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
   while (true) {
@@ -224,8 +198,8 @@ export async function findKnowledgeDocumentIds(title: string, signal: AbortSigna
   }
 }
 
-export async function hasKnowledgeUploadStorage(signal: AbortSignal) {
-  const { error, status } = await supabase().from("knowledge_upload_chunks").select("upload_id")
+export async function hasKnowledgeUploadStorage(db: UserDatabase, signal: AbortSignal) {
+  const { error, status } = await db.from("knowledge_upload_chunks").select("upload_id")
     .limit(1).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(8_000)]));
   if (error && ["PGRST205", "42P01"].includes(error.code)) return false;
   if (error) throw knowledgeDatabaseError("check_knowledge_upload_storage", status, error);
@@ -242,12 +216,11 @@ function knowledgeChunkRows(chunks: EmbeddedKnowledgeChunk[], offset: number) {
   }));
 }
 
-export async function saveNewKnowledgeDocument(title: string, chunks: EmbeddedKnowledgeChunk[], signal: AbortSignal) {
+export async function saveNewKnowledgeDocument(db: UserDatabase, title: string, chunks: EmbeddedKnowledgeChunk[], signal: AbortSignal) {
   // Obsługa nowych tytułów w bazie, w której migracja nie została jeszcze uruchomiona.
-  if ((await findKnowledgeDocumentIds(title, signal)).length !== 0) return "conflict";
+  if ((await findKnowledgeDocumentIds(db, title, signal)).length !== 0) return "conflict";
   signal.throwIfAborted();
 
-  const db = supabase();
   const { data: document, error, status } = await db.from("documents").insert({ title })
     .select("id::text").abortSignal(AbortSignal.timeout(8_000)).single();
   if (error) throw knowledgeDatabaseError("insert_knowledge_document", status, error);
@@ -257,11 +230,11 @@ export async function saveNewKnowledgeDocument(title: string, chunks: EmbeddedKn
     for (let offset = 0; offset < chunks.length; offset += 100) {
       signal.throwIfAborted();
       const rows = knowledgeChunkRows(chunks, offset).map((chunk) => ({ document_id: document.id, ...chunk }));
-      const { error, status } = await db.from("chunks").insert(rows).abortSignal(AbortSignal.timeout(8_000));
+      const { error, status } = await db.from("chunks").insert(rows, { defaultToNull: false }).abortSignal(AbortSignal.timeout(8_000));
       if (error) throw knowledgeDatabaseError("insert_knowledge_chunks", status, error);
     }
 
-    const ids = await findKnowledgeDocumentIds(title, signal);
+    const ids = await findKnowledgeDocumentIds(db, title, signal);
     if (ids.length !== 1 || ids[0] !== document.id) return "conflict";
     saved = true;
     return "saved";
@@ -279,20 +252,20 @@ export async function saveNewKnowledgeDocument(title: string, chunks: EmbeddedKn
 }
 
 export async function saveKnowledgeDocument(
+  db: UserDatabase,
   title: string,
   chunks: EmbeddedKnowledgeChunk[],
   replaceIds: string[],
   signal: AbortSignal,
 ) {
   const uploadId = crypto.randomUUID();
-  const db = supabase();
   let committed = false;
   try {
     // Mniejsze zapisy do tabeli roboczej nie zmieniają widocznych dokumentów.
     for (let offset = 0; offset < chunks.length; offset += 100) {
       signal.throwIfAborted();
       const rows = knowledgeChunkRows(chunks, offset).map((chunk) => ({ upload_id: uploadId, ...chunk }));
-      const { error, status } = await db.from("knowledge_upload_chunks").insert(rows)
+      const { error, status } = await db.from("knowledge_upload_chunks").insert(rows, { defaultToNull: false })
         .abortSignal(AbortSignal.timeout(8_000));
       if (error) throw knowledgeDatabaseError("stage_knowledge_chunks", status, error);
     }
@@ -315,16 +288,16 @@ export async function saveKnowledgeDocument(
   }
 }
 
-export async function deleteKnowledgeDocument(id: string) {
-  const { data, error, status } = await supabase().rpc("delete_knowledge_document", { p_id: id })
+export async function deleteKnowledgeDocument(db: UserDatabase, id: string) {
+  const { data, error, status } = await db.rpc("delete_knowledge_document", { p_id: id })
     .abortSignal(AbortSignal.timeout(8_000));
   if (error) throw knowledgeDatabaseError("delete_knowledge_document", status, error);
   return data === true;
 }
 
-export async function loadStoredUserProfile(signal?: AbortSignal) {
+export async function loadStoredUserProfile(db: UserDatabase, signal?: AbortSignal) {
   const timeout = AbortSignal.timeout(3_000);
-  const { data, error, status } = await supabase().from("user_profiles").select("name, preferences")
+  const { data, error, status } = await db.from("user_profiles").select("name, preferences")
     .abortSignal(signal ? AbortSignal.any([signal, timeout]) : timeout).maybeSingle();
   if (error) {
     logDatabaseError("user_profiles", status, error);
@@ -333,33 +306,65 @@ export async function loadStoredUserProfile(signal?: AbortSignal) {
   return data;
 }
 
-export async function loadUserProfile(signal?: AbortSignal): Promise<UserProfile | null> {
-  const profile = await loadStoredUserProfile(signal);
+export async function loadUserProfile(db: UserDatabase, signal?: AbortSignal): Promise<UserProfile | null> {
+  const profile = await loadStoredUserProfile(db, signal);
   return profile ? sanitizeUserProfile(profile.name, profile.preferences) : null;
 }
 
-export async function saveUserProfile(profile: UserProfile, signal: AbortSignal): Promise<boolean> {
-  const { data, error, status } = await supabase().rpc("save_user_profile", {
-    p_name: profile.name ?? null,
-    p_preferences: profile.preferences,
-  }).abortSignal(signal);
-  if (error) {
-    logDatabaseError("save_user_profile", status, error);
-    throw new Error("Nie udało się zapisać profilu");
-  }
-  return data;
-}
-
-export async function editUserProfile(edit: ProfileEdit, requestSignal: AbortSignal): Promise<boolean> {
-  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(8_000)]);
-  const db = supabase();
+export async function saveUserProfile(
+  db: UserDatabase,
+  profile: UserProfile,
+  signal: AbortSignal,
+  { onlyIfEmpty = false } = {},
+): Promise<boolean> {
+  const name = profile.name?.trim();
+  if (!name && Object.keys(profile.preferences).length === 0) return false;
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    const profile = await loadStoredUserProfile(signal);
+    const current = await loadStoredUserProfile(db, signal);
+    if (onlyIfEmpty && !isEmptyStoredProfile(current)) return false;
+    if (!current) {
+      // Domyślne auth.uid() ustala właściciela także przy dwóch równoczesnych zapisach.
+      const { data, error, status } = await db.from("user_profiles")
+        .upsert({ name: name ?? null, preferences: profile.preferences },
+          { onConflict: "user_id", ignoreDuplicates: true, defaultToNull: false })
+        .select("name").abortSignal(signal).maybeSingle();
+      if (error) {
+        logDatabaseError("insert_user_profile", status, error);
+        throw new Error("Nie udało się zapisać profilu");
+      }
+      if (data) return true;
+      continue;
+    }
+
+    const previous = current.preferences;
+    if (previous !== null && (typeof previous !== "object" || Array.isArray(previous))) {
+      throw new Error("Nieprawidłowy format preferencji profilu");
+    }
+    const preferences = { ...previous, ...profile.preferences };
+    const query = db.from("user_profiles").update({ name: name ?? current.name, preferences });
+    const matchName = current.name === null ? query.is("name", null) : query.eq("name", current.name);
+    const matchProfile = previous === null
+      ? matchName.is("preferences", null)
+      : matchName.eq("preferences", JSON.stringify(previous));
+    const { data, error, status } = await matchProfile.select("name").abortSignal(signal).maybeSingle();
+    if (error) {
+      logDatabaseError("save_user_profile", status, error);
+      throw new Error("Nie udało się zapisać profilu");
+    }
+    if (data) return true;
+  }
+  return false;
+}
+
+export async function editUserProfile(db: UserDatabase, edit: ProfileEdit, requestSignal: AbortSignal): Promise<boolean> {
+  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(8_000)]);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const profile = await loadStoredUserProfile(db, signal);
     if (!profile) {
       if (edit.value === null) return true;
-      if (edit.field === "name") return saveUserProfile({ name: edit.value, preferences: {} }, signal);
-      return isCommercePreference(edit.key) && saveUserProfile({ preferences: { [edit.key]: edit.value } }, signal);
+      if (edit.field === "name") return saveUserProfile(db, { name: edit.value, preferences: {} }, signal);
+      return isCommercePreference(edit.key) && saveUserProfile(db, { preferences: { [edit.key]: edit.value } }, signal);
     }
 
     let update;
@@ -371,7 +376,7 @@ export async function editUserProfile(edit: ProfileEdit, requestSignal: AbortSig
       const previous = profile.preferences;
       if (!previous || typeof previous !== "object" || Array.isArray(previous) || !Object.hasOwn(previous, edit.key)) {
         if (edit.value === null) return true;
-        return isCommercePreference(edit.key) && saveUserProfile({ preferences: { [edit.key]: edit.value } }, signal);
+        return isCommercePreference(edit.key) && saveUserProfile(db, { preferences: { [edit.key]: edit.value } }, signal);
       }
       const preferences = { ...previous } as Record<string, unknown>;
       if (edit.value === null) delete preferences[edit.key];
@@ -390,8 +395,8 @@ export async function editUserProfile(edit: ProfileEdit, requestSignal: AbortSig
   return false;
 }
 
-export async function clearUserProfile(requestSignal: AbortSignal) {
-  const { error, status } = await supabase().from("user_profiles")
+export async function clearUserProfile(db: UserDatabase, requestSignal: AbortSignal) {
+  const { error, status } = await db.from("user_profiles")
     .update({ name: null, preferences: {} })
     .or("name.not.is.null,preferences.not.is.null")
     .abortSignal(AbortSignal.any([requestSignal, AbortSignal.timeout(8_000)]));
@@ -413,49 +418,95 @@ function messageContent(message: ChatMessage) {
   }).join("").trim();
 }
 
-export async function saveChatTurn(conversationId: string, user: ChatMessage, assistant: ChatMessage, newConversation: boolean) {
+type ConversationRef = Pick<Conversation, "id" | "title">;
+
+async function findConversation(db: UserDatabase, chatKey: string): Promise<ConversationRef | null> {
+  const { data, error, status } = await db.from("conversations").select("id::text, title")
+    .eq("chat_key", chatKey).abortSignal(AbortSignal.timeout(8_000)).maybeSingle();
+  if (error) {
+    logDatabaseError("find_conversation", status, error);
+    throw new Error("Nie udało się odczytać rozmowy");
+  }
+  return data;
+}
+
+export async function prepareChatConversation(db: UserDatabase, chatKey: string, newConversation: boolean): Promise<ConversationRef | null> {
+  const existing = await findConversation(db, chatKey);
+  if (existing || !newConversation) return existing;
+
+  // Unikalny chat_key odrzuca próbę utworzenia rozmowy z kluczem już zajętym.
+  // Drugi odczyt przez RLS rozróżnia ponowienie własnego zapisu od braku dostępu.
+  const { data, error, status } = await db.from("conversations").insert({ chat_key: chatKey, title: null })
+    .select("id::text, title").abortSignal(AbortSignal.timeout(8_000)).single();
+  if (error?.code === "23505") return findConversation(db, chatKey);
+  if (error) {
+    logDatabaseError("insert_conversation", status, error);
+    throw new Error("Nie udało się zapisać rozmowy");
+  }
+  return data;
+}
+
+export async function saveChatTurn(db: UserDatabase, conversation: ConversationRef, user: ChatMessage, assistant: ChatMessage) {
   const userContent = messageContent(user);
   const assistantContent = messageContent(assistant);
   if (!assistantContent) return false;
-  const db = supabase();
-  let title: string | null = null;
-  if (newConversation) {
-    const { data, error, status } = await db.from("conversations").select("chat_key")
-      .eq("chat_key", conversationId).abortSignal(AbortSignal.timeout(8_000)).maybeSingle();
-    if (error) {
-      logDatabaseError("conversation_title", status, error);
-      throw new Error("Nie udało się sprawdzić istnienia rozmowy w Supabase");
+
+  const knowledge = assistant.metadata?.usedTools?.includes("searchKnowledge");
+  const content = knowledge ? packKnowledgeAnswer(assistantContent, assistant.metadata?.knowledgeSources ?? []) : assistantContent;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const signal = AbortSignal.timeout(8_000);
+    const { data: saved, error: savedError, status: savedStatus } = await db.from("messages")
+      .select("id::text").eq("conversation_id", conversation.id).eq("turn_key", user.id)
+      .abortSignal(signal).maybeSingle();
+    if (savedError) {
+      logDatabaseError("find_saved_turn", savedStatus, savedError);
+      throw new Error("Nie udało się sprawdzić zapisu wiadomości");
     }
-    if (!data) title = await generateConversationTitle(userContent, assistantContent);
+    if (saved) return true;
+
+    const { data: last, error: lastError, status: lastStatus } = await db.from("messages")
+      .select("position::text").eq("conversation_id", conversation.id)
+      .order("position", { ascending: false }).limit(1).abortSignal(signal).maybeSingle();
+    if (lastError) {
+      logDatabaseError("find_last_message", lastStatus, lastError);
+      throw new Error("Nie udało się ustalić kolejności wiadomości");
+    }
+    const position = BigInt(last?.position ?? 0) + BigInt(1);
+    // Jedno żądanie zapisuje obie wiadomości. Konflikt pozycji lub ponowienie
+    // żądania sprawdzamy od nowa, korzystając z istniejących indeksów unikalnych.
+    const { error, status } = await db.from("messages").insert([
+      { conversation_id: conversation.id, position: position.toString(), role: "user", content: userContent, turn_key: user.id },
+      { conversation_id: conversation.id, position: (position + BigInt(1)).toString(), role: "assistant", content, turn_key: null },
+    ], { defaultToNull: false }).abortSignal(signal);
+    if (!error) {
+      if (!last && conversation.title === null) {
+        const title = await generateConversationTitle(userContent, assistantContent);
+        const result = await db.from("conversations").update({ title })
+          .eq("id", conversation.id).is("title", null).abortSignal(AbortSignal.timeout(8_000));
+        if (result.error) logDatabaseError("title_conversation", result.status, result.error);
+      }
+      return true;
+    }
+    if (error.code !== "23505") {
+      logDatabaseError("insert_chat_turn", status, error);
+      throw new Error("Nie udało się zapisać wiadomości");
+    }
   }
-  const { error, status } = await db.rpc("save_chat_turn", {
-    p_conversation_id: conversationId,
-    p_message_id: user.id,
-    p_title: title,
-    p_user_content: userContent,
-    p_assistant_content: assistant.metadata?.usedTools?.includes("searchKnowledge")
-      ? packKnowledgeAnswer(assistantContent, assistant.metadata.knowledgeSources ?? [])
-      : assistantContent,
-  }).abortSignal(AbortSignal.timeout(8_000));
-  if (error) {
-    logDatabaseError("save_chat_turn", status, error);
-    throw new Error("Nie udało się zapisać rozmowy w Supabase");
-  }
-  return true;
+  return false;
 }
 
-export async function deleteConversation(conversationId: string) {
-  const { error, status } = await supabase().rpc("delete_chat_conversation", {
-    p_conversation_id: conversationId,
-  }).abortSignal(AbortSignal.timeout(8_000));
+export async function deleteConversation(db: UserDatabase, conversationId: string) {
+  const { data, error, status } = await db.from("conversations").delete().eq("chat_key", conversationId)
+    .select("id::text").abortSignal(AbortSignal.timeout(8_000)).maybeSingle();
   if (error) {
-    logDatabaseError("delete_chat_conversation", status, error);
+    logDatabaseError("delete_conversation", status, error);
     throw new Error("Nie udało się usunąć rozmowy z Supabase");
   }
+  return data !== null;
 }
 
-export async function listConversations() {
-  const db = supabase();
+export async function listConversations(db: UserDatabase) {
   const signal = AbortSignal.timeout(8_000);
   const conversations: { id: string; title: string | null; createdAt: string; messageCount: number }[] = [];
   let cursor: { id: string; created_at: string } | undefined;
@@ -483,11 +534,10 @@ export async function listConversations() {
   }
 }
 
-export async function loadConversation(chatKey?: string) {
-  const db = supabase();
+export async function loadConversation(db: UserDatabase, chatKey?: string) {
   const signal = AbortSignal.timeout(8_000);
   // Odczyt jako tekst zachowuje pełną wartość identyfikatorów bigint.
-  const query = db.from("conversations").select("id::text, chat_key").abortSignal(signal);
+  const query = db.from("conversations").select("id::text, chat_key, title").abortSignal(signal);
   const { data: conversation, error, status } = await (chatKey
     ? query.eq("chat_key", chatKey)
     : query.order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1)
@@ -500,10 +550,10 @@ export async function loadConversation(chatKey?: string) {
 
   const messages: ChatMessage[] = [];
   const pageSize = 100;
-  let position = 0;
+  let position: string | number = 0;
   while (true) {
     const { data, error: messageError, status: messageStatus } = await db.from("messages")
-      .select("id::text, turn_key, role, content, position")
+      .select("id::text, turn_key, role, content, position::text")
       .eq("conversation_id", conversation.id).gt("position", position)
       .order("position", { ascending: true }).limit(pageSize).abortSignal(signal);
     if (messageError) {
@@ -525,10 +575,10 @@ export async function loadConversation(chatKey?: string) {
   }
 
   await loadKnowledgeSourceContent(db, messages);
-  return { id: conversation.chat_key, messages };
+  return { id: conversation.chat_key, title: conversation.title, messages };
 }
 
-async function loadKnowledgeSourceContent(db: ReturnType<typeof supabase>, messages: ChatMessage[]) {
+async function loadKnowledgeSourceContent(db: UserDatabase, messages: ChatMessage[]) {
   const sources: KnowledgeSource[] = messages.flatMap(({ metadata }) => metadata?.knowledgeSources ?? []);
   const ids = [...new Set(sources.map(({ chunkId }) => chunkId))];
   if (!ids.length) return;

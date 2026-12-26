@@ -79,8 +79,8 @@ export function createDiagnosticsTool(model: string, getToolNames: () => string[
     execute: async () => toolResult({
       model, narzedzia: getToolNames(), limitKrokow,
       zmienneUstawione: {
-        CHAT_PASSWORD: Boolean(process.env.CHAT_PASSWORD?.trim()),
-        SESSION_SECRET: Boolean(process.env.SESSION_SECRET),
+        NEXT_PUBLIC_SUPABASE_URL: Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()),
+        NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: Boolean(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim()),
         OPENROUTER_API_KEY: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
         OPENROUTER_MODEL: Boolean(process.env.OPENROUTER_MODEL?.trim()),
       },

@@ -1,17 +1,17 @@
-import { cookies } from "next/headers";
 import Link from "next/link";
-import { redirect } from "next/navigation";
-import { SESSION_COOKIE, verifySession } from "../../lib/server/session";
+import { requirePageSession } from "../../lib/server/page-auth.ts";
 import { commercePreferenceExample, commercePreferenceFields, isCommercePreference, profilePreferenceLabel } from "../../lib/server/user-profile";
 import { loadStoredUserProfile } from "../../lib/supabase";
 import ProfileEditor from "./profile-editor";
 
+export const dynamic = "force-dynamic";
+
 export const metadata = { title: "Mój profil | Mój chatbot" };
 
 export default async function ProfilePage() {
-  if (!verifySession((await cookies()).get(SESSION_COOKIE)?.value)) redirect("/");
+  const { client } = await requirePageSession("/profile");
 
-  const profile = await loadStoredUserProfile().catch(() => undefined);
+  const profile = await loadStoredUserProfile(client).catch(() => undefined);
   const savedPreferences = profile?.preferences;
   const values = new Map(savedPreferences && typeof savedPreferences === "object" && !Array.isArray(savedPreferences)
     ? Object.entries(savedPreferences) : []);

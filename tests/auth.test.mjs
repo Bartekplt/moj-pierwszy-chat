@@ -1,156 +1,149 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST as login } from "../app/api/login/route.ts";
 import { POST as logout } from "../app/api/logout/route.ts";
 import { POST as chat } from "../app/api/agent/route.ts";
-import { createSession, verifySession, SESSION_COOKIE, SESSION_TTL } from "../lib/server/session.ts";
+import { POST as dashboard } from "../app/api/dashboard/route.ts";
+import { DELETE as history } from "../app/api/history/[id]/route.ts";
+import * as profile from "../app/api/profile/route.ts";
+import * as upload from "../app/api/upload/route.ts";
+import { POST as startGoogle } from "../app/auth/google/route.ts";
+import { GET as googleCallback } from "../app/auth/callback/route.ts";
+import { loadGoogleProfile } from "../lib/server/google-profile.ts";
+import { GET as confirm } from "../app/login/confirm/route.ts";
+import { requestSession } from "../lib/server/auth.ts";
+import { cookieForSession, defaultUserId, initializeAuth, sessionFor } from "./supabase-auth-fixture.mjs";
 
-// Wyłącznie wartości testowe; bez wczytywania .env i bez prawdziwej sieci.
-process.env.NODE_ENV = "test";
-process.env.VERCEL = "";
-process.env.CHAT_PASSWORD = "";
-process.env.SESSION_SECRET = "";
-process.env.OPENROUTER_API_KEY = "test-only-key";
-process.env.OPENROUTER_MODEL = "test/model";
-const password = "test-only-workshop-password";
-const secret = "test-only-secret-with-at-least-32-characters";
-let modelCalls = 0;
-globalThis.fetch = async () => {
-  modelCalls += 1;
-  throw new Error("Żadnych połączeń z modelem w testach ochrony");
-};
+await initializeAuth();
 
-const makeRequest = (path, body, headers = {}) => new Request(`http://localhost${path}`, {
+const makeRequest = (path, body = {}, headers = {}) => new Request(`http://localhost${path}`, {
   method: "POST", body: JSON.stringify(body),
-  headers: { "Content-Type": "application/json", Origin: "http://localhost", "x-real-ip": "203.0.113.5", ...headers },
+  headers: { "Content-Type": "application/json", Origin: "http://localhost", ...headers },
 });
-const loginRequest = (value = password, headers = {}) => makeRequest("/api/login", { password: value }, headers);
-const chatRequest = (cookie = "") => makeRequest("/api/agent", {
-  mode: "chat", messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: "Cześć" }] }],
-}, { Cookie: cookie });
-const cookieFor = (token) => `${SESSION_COOKIE}=${token}`;
 
-test("ochrona warsztatowego czatu", async (t) => {
-  let cookie;
+test("wszystkie chronione metody zwracają 401 przed odczytem danych żądania", async () => {
+  const request = makeRequest("/api/agent");
+  for (const handle of [chat, dashboard, history, profile.GET, profile.POST, profile.PATCH, profile.DELETE, upload.POST, upload.DELETE, logout]) {
+    assert.equal((await handle(request, { params: Promise.resolve({ id: "unused" }) })).status, 401);
+  }
+  assert.equal(request.bodyUsed, false);
+});
 
-  await t.test("brak konfiguracji blokuje logowanie i czat", async () => {
-    assert.equal((await login(loginRequest())).status, 503);
-    assert.equal((await chat(chatRequest())).status, 401);
+test("serwer używa zweryfikowanej tożsamości i odrzuca błędne tokeny", async () => {
+  const valid = cookieForSession();
+  const request = makeRequest("/api/agent", {}, { Cookie: valid });
+  const session = await requestSession(request);
+  assert.equal(session?.userId, defaultUserId);
+  assert.equal(session?.email, "example@example.test");
+  assert.equal((await chat(request)).status, 400);
+
+  const prefix = valid.indexOf("base64-") + 7;
+  const forged = JSON.parse(Buffer.from(valid.slice(prefix), "base64url").toString("utf8"));
+  forged.access_token = forged.access_token.replace(/(?<=\.)[\w-]+$/, "bad-signature");
+  for (const Cookie of [valid.slice(0, prefix) + Buffer.from(JSON.stringify(forged)).toString("base64url"),
+    cookieForSession({ iat: 0 }), cookieForSession({ anonymous: true })]) {
+    assert.equal((await chat(makeRequest("/api/agent", {}, { Cookie }))).status, 401);
+  }
+});
+
+test("wylogowanie wymaga sesji i zgodnego pochodzenia oraz usuwa ciasteczko", async (t) => {
+  const Cookie = cookieForSession();
+  const foreign = { Origin: "https://obca-strona.example", Cookie };
+  assert.equal((await logout(makeRequest("/api/logout", {}, foreign))).status, 403);
+  assert.equal((await chat(makeRequest("/api/agent", {}, foreign))).status, 403);
+
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    assert.equal(url.pathname, "/auth/v1/logout");
+    assert.equal(url.searchParams.get("scope"), "local");
+    return new Response(null, { status: 204 });
   });
-  process.env.CHAT_PASSWORD = password;
-  process.env.SESSION_SECRET = secret;
+  const response = await logout(makeRequest("/api/logout", {}, { Cookie }));
+  assert.equal(response.status, 204);
+  assert.match(response.headers.get("set-cookie"), /Max-Age=0/);
+  assert.match(response.headers.get("cache-control"), /no-store/);
+});
 
-  await t.test("błędne i puste hasło nie tworzą sesji", async () => {
-    const wrong = await login(loginRequest("błędne"));
-    assert.equal(wrong.status, 401);
-    assert.equal(wrong.headers.get("set-cookie"), null);
-    assert.equal((await login(loginRequest("   "))).status, 400);
-  });
+test("potwierdzenie rejestracji bez kodu wraca do logowania", async () => {
+  const response = await confirm(new Request("http://localhost/login/confirm"));
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get("location"), "/login?confirmation=failed");
+});
 
-  await t.test("poprawne hasło tworzy podpisane cookie bez hasła", async () => {
-    const response = await login(loginRequest());
-    assert.equal(response.status, 204);
-    const header = response.headers.get("set-cookie");
-    assert.match(header, /HttpOnly/);
-    assert.match(header, /SameSite=Strict/);
-    assert.match(header, new RegExp(`Max-Age=${SESSION_TTL}`));
-    assert.ok(!header.includes("Secure"));
-    cookie = header.split(";")[0];
-    const token = cookie.slice(SESSION_COOKIE.length + 1);
-    assert.ok(verifySession(token));
-    const payload = Buffer.from(token.split(".")[0], "base64url").toString("utf8");
-    assert.ok(!payload.includes(password));
-    assert.ok(!payload.includes(secret));
-  });
+test("powrót po logowaniu zachowuje wewnętrzny adres i odrzuca zewnętrzne adresy", async () => {
+  const { loginPath, safeReturnPath } = await import("../lib/auth/return-path.ts");
+  assert.equal(safeReturnPath("/?conversation=abc"), "/?conversation=abc");
+  assert.equal(loginPath("/upload?view=all"), "/login?next=%2Fupload%3Fview%3Dall");
+  for (const address of ["https://other.example/upload", "//other.example", "/\\other.example",
+    "/%2fother.example", "/\n/other.example", "/login", "/api/agent", ["/upload", "/history"]]) {
+    assert.equal(safeReturnPath(address), "/");
+  }
 
-  await t.test("brak sesji, fałszerstwo i wygaśnięcie dają 401 przed wywołaniem modelu", async () => {
-    const token = createSession();
-    const now = Math.floor(Date.now() / 1000);
-    for (const invalidCookie of ["", cookieFor("fake-session"), cookieFor(`${token.slice(0, -1)}!`),
-      cookieFor(createSession(now - SESSION_TTL))]) {
-      assert.equal((await chat(chatRequest(invalidCookie))).status, 401);
-    }
-    // Poprawna sesja przechodzi kontrolę dostępu; błędne body zatrzymuje ją przed modelem.
-    assert.equal((await chat(makeRequest("/api/agent", { mode: "chat", messages: [] }, { Cookie: cookie }))).status, 400);
-    assert.equal(verifySession(token, now + SESSION_TTL), false);
-    process.env.CHAT_PASSWORD = "changed-password";
-    assert.equal(verifySession(token), false);
-    process.env.CHAT_PASSWORD = password;
-    process.env.SESSION_SECRET = "short";
-    assert.equal(verifySession(token), false);
-    assert.equal((await login(loginRequest())).status, 503);
-    process.env.SESSION_SECRET = secret;
-  });
+  const response = await confirm(new Request("http://localhost/login/confirm?next=%2Fupload"));
+  assert.equal(response.headers.get("location"), "/login?next=%2Fupload&confirmation=failed");
+});
 
-  await t.test("obce pochodzenie nie pozwala logować, wylogować ani korzystać z czatu", async () => {
-    const foreign = { Origin: "https://obca-strona.example", Cookie: cookie };
-    assert.equal((await login(loginRequest(password, foreign))).status, 403);
-    assert.equal((await logout(makeRequest("/api/logout", {}, foreign))).status, 403);
-    assert.equal((await chat(makeRequest("/api/agent", {}, foreign))).status, 403);
-  });
 
-  await t.test("wyjście usuwa cookie; po jego usunięciu czat odmawia dostępu", async () => {
-    const response = await logout(makeRequest("/api/logout", {}, { Cookie: cookie }));
-    assert.equal(response.status, 204);
-    assert.match(response.headers.get("set-cookie"), /Max-Age=0/);
-    const clearedCookie = response.headers.get("set-cookie").split(";")[0];
-    assert.equal((await chat(chatRequest(clearedCookie))).status, 401);
+test("Google OAuth używa PKCE i adresu bieżącej aplikacji", async (t) => {
+  const origin = "https://sklep.example";
+  const request = new Request("https://internal.example/auth/google", {
+    method: "POST",
+    headers: { Host: "sklep.example", Origin: origin },
+    body: new URLSearchParams({ next: "/upload?tab=files" }),
   });
+  const start = await startGoogle(request);
+  assert.equal(start.status, 303);
+  const provider = new URL(start.headers.get("location"));
+  assert.equal(provider.pathname, "/auth/v1/authorize");
+  assert.equal(provider.searchParams.get("provider"), "google");
+  assert.equal(provider.searchParams.get("redirect_to"), origin + "/auth/callback");
+  assert.equal(provider.searchParams.get("code_challenge_method"), "s256");
+  assert.ok(provider.searchParams.get("code_challenge"));
+  const cookies = start.headers.getSetCookie().map((item) => item.split(";")[0]).join("; ");
+  assert.match(cookies, /code-verifier/);
+  assert.match(cookies, /laba-google-return=/);
 
-  await t.test("szósta lokalna próba jest blokowana nawet z poprawnym hasłem", async () => {
-    assert.equal((await login(loginRequest("wrong-4"))).status, 401);
-    assert.equal((await login(loginRequest("wrong-5"))).status, 401);
-    const limited = await login(loginRequest());
-    assert.equal(limited.status, 429);
-    assert.ok(Number(limited.headers.get("retry-after")) > 0);
-    assert.equal(limited.headers.get("set-cookie"), null);
-    assert.equal(modelCalls, 0, "Żadna próba ochrony nie może wywołać modelu");
+  t.mock.method(globalThis, "fetch", async (input, options) => {
+    const url = new URL(input);
+    assert.equal(url.pathname, "/auth/v1/token");
+    assert.equal(url.searchParams.get("grant_type"), "pkce");
+    const payload = JSON.parse(options.body);
+    assert.equal(payload.auth_code, "code-from-provider");
+    assert.ok(payload.code_verifier);
+    return Response.json(sessionFor());
   });
+  const callback = await googleCallback(new Request(origin + "/auth/callback?code=code-from-provider", {
+    headers: { Cookie: cookies },
+  }));
+  assert.equal(callback.status, 303);
+  assert.equal(callback.headers.get("location"), "/upload?tab=files");
+  assert.match(callback.headers.getSetCookie().join(" "), /sb-supabase-auth-token=/);
+  assert.match(callback.headers.getSetCookie().join(" "), /laba-google-return=; Max-Age=0/);
+});
 
-  await t.test("produkcja blokuje logowanie bez zewnętrznego limitera", async () => {
-    process.env.NODE_ENV = "production";
-    assert.equal((await login(loginRequest())).status, 503);
-    process.env.VERCEL = "1";
-    process.env.VERCEL_ENV = "production";
-    process.env.VERCEL_PROJECT_PRODUCTION_URL = "workshop.vercel.app";
-    process.env.VERCEL_URL = "workshop-protected-deployment.vercel.app";
-    globalThis.fetch = async () => new Response(null, { status: 404 });
-    assert.equal((await login(loginRequest())).status, 503);
-    globalThis.fetch = async () => { throw new Error("Firewall unavailable"); };
-    assert.equal((await login(loginRequest())).status, 503);
-  });
+test("Google OAuth zwraca do logowania po anulowaniu lub błędzie", async () => {
+  const cancelled = await googleCallback(new Request("https://sklep.example/auth/callback?error=access_denied&next=//inna.example"));
+  assert.equal(cancelled.status, 303);
+  assert.equal(cancelled.headers.get("location"), "/login?google=cancelled");
+  const failed = await googleCallback(new Request("https://sklep.example/auth/callback?error=server_error&next=/history"));
+  assert.equal(failed.headers.get("location"), "/login?next=%2Fhistory&google=failed");
+  const foreign = await startGoogle(new Request("https://sklep.example/auth/google", {
+    method: "POST", headers: { Origin: "https://inna.example" }, body: new URLSearchParams(),
+  }));
+  assert.equal(foreign.headers.get("location"), "/login?google=failed");
+  assert.equal(foreign.headers.getSetCookie().length, 0);
+});
 
-  await t.test("produkcja sprawdza Firewall przez publiczną domenę; blokada nie tworzy sesji", async () => {
-    let firewallCalls = 0;
-    globalThis.fetch = async (url) => {
-      firewallCalls += 1;
-      assert.match(String(url), /^https:\/\/workshop\.vercel\.app\//);
-      return new Response(null, { status: 204 });
-    };
-    const allowed = await login(loginRequest(password, { Host: "localhost", "x-forwarded-host": "attacker.example" }));
-    assert.equal(allowed.status, 204);
-    assert.equal(firewallCalls, 1);
-    assert.match(allowed.headers.get("set-cookie"), /; Secure/);
-    globalThis.fetch = async () => new Response(null, { status: 429 });
-    const limited = await login(loginRequest());
-    assert.equal(limited.status, 429);
-    assert.equal(limited.headers.get("set-cookie"), null);
+test("nagłówek korzysta z danych powiązanej tożsamości Google", async () => {
+  const session = { userId: defaultUserId, sessionId: "test", hasGoogleIdentity: true };
+  const identity = { provider: "google", identity_data: {
+    name: "Jan Kowalski", given_name: "Jan", picture: "https://lh3.googleusercontent.com/test",
+  } };
+  const user = { id: defaultUserId, identities: [identity], user_metadata: { name: "Nieprawidłowe imię" } };
+  const client = { auth: { getUser: async () => ({ data: { user }, error: null }) } };
+  assert.deepEqual(await loadGoogleProfile({ client, session }), {
+    name: "Jan", avatar: "https://lh3.googleusercontent.com/test",
   });
-
-  await t.test("brak domeny produkcyjnej nie powoduje obejścia ograniczenia", async () => {
-    process.env.VERCEL_PROJECT_PRODUCTION_URL = "";
-    assert.equal((await login(loginRequest())).status, 503);
-    process.env.VERCEL_PROJECT_PRODUCTION_URL = "workshop.vercel.app";
-  });
-
-  await t.test("preview nie przełącza się na produkcję, gdy techniczny adres wymaga logowania", async () => {
-    process.env.VERCEL_ENV = "preview";
-    globalThis.fetch = async (url) => {
-      assert.match(String(url), /^https:\/\/workshop-protected-deployment\.vercel\.app\//);
-      return new Response(null, { status: 302 });
-    };
-    assert.equal((await login(loginRequest())).status, 503);
-    process.env.NODE_ENV = "test";
-    process.env.VERCEL = "";
-  });
+  assert.equal(await loadGoogleProfile({ client, session: { ...session, hasGoogleIdentity: false } }), null);
+  identity.identity_data.picture = "https://inna.example/avatar.png";
+  assert.equal((await loadGoogleProfile({ client, session })).avatar, undefined);
 });

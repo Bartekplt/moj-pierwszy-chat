@@ -1,3 +1,4 @@
+import type { AuthenticatedUser } from "./auth.ts";
 import { assistantInstructions } from "./assistant-persona.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { getChatModelId } from "../model.ts";
@@ -20,8 +21,8 @@ import { googleIds } from "../spreadsheets.ts";
 import { decodeDocument, type ChatDocument } from "./document-input.ts";
 import { createPdfTool } from "./pdf-tool.ts";
 import { createSpreadsheetTool } from "./spreadsheet-tool.ts";
-import { commerceQuestionField, extractUserProfile, nextCommerceQuestion, profileFacts, profileInstructions,
-  shouldAskCommerceQuestion, type UserProfile } from "./user-profile.ts";
+import { commerceQuestionField, extractUserProfile, profileFacts, profileInstructions,
+  type UserProfile } from "./user-profile.ts";
 import { z } from "zod";
 import {
   APICallError,
@@ -72,6 +73,7 @@ function calculationPlan(message: ChatMessage | undefined) {
 export async function chatResponse(
   request: Request,
   body: unknown,
+  { client, session }: AuthenticatedUser,
   startedAt = performance.now(),
   chatStepLimit = 10,
   saveTurn?: (user: ChatMessage, assistant: ChatMessage) => Promise<boolean | void>,
@@ -79,6 +81,7 @@ export async function chatResponse(
     load: (signal: AbortSignal) => Promise<UserProfile | null>;
     save: (profile: UserProfile, signal: AbortSignal) => Promise<boolean>;
   },
+  authorizeTurn?: () => Promise<Response | null>,
 ) {
   let messages: ChatMessage[];
   let userMessage: ChatMessage;
@@ -130,6 +133,9 @@ export async function chatResponse(
     return new Response("Nieprawidłowa rozmowa. Wpisz niepustą wiadomość.", { status: 400 });
   }
 
+  const accessFailure = await authorizeTurn?.();
+  if (accessFailure) return accessFailure;
+
   const vision = messages.some((message) => message.parts.some((part) => part.type === "file" && IMAGE_TYPES.includes(part.mediaType)));
   const currentResponseError = vision
     ? "Nie udało się przeanalizować zdjęcia. Model rozmowy może być niedostępny albo nie obsługiwać obrazów. Spróbuj ponownie lub wybierz w konfiguracji model z obsługą zdjęć."
@@ -160,12 +166,6 @@ export async function chatResponse(
     const previousQuestion = previousMessage?.role === "assistant" ? commerceQuestionField(messageText(previousMessage)) : undefined;
     const answerTo = profile !== undefined && previousQuestion && !profile?.preferences[previousQuestion] ? previousQuestion : undefined;
     const proposedProfile = extractUserProfile(userText, answerTo);
-    const answeredPreference = Boolean(answerTo && proposedProfile.preferences[answerTo]);
-    const askAboutCommerce = profile !== undefined && !plan && shouldAskCommerceQuestion(userText, answeredPreference);
-    const askedCommerceFields = askAboutCommerce ? messages.flatMap((message) => {
-      const field = message.role === "assistant" ? commerceQuestionField(messageText(message)) : undefined;
-      return field ? [field] : [];
-    }) : [];
     const newFacts = profileFacts(proposedProfile);
     let profileSaved = false;
     const canSaveProfile = profileStore && !plan && chatStepLimit > 1 && Object.keys(newFacts).length > 0;
@@ -193,15 +193,15 @@ export async function chatResponse(
     ));
     const tools = task.limitTools({
       web_search: openrouter.tools.webSearch({ maxResults: 3, engine: "native" }),
-      searchKnowledge: createSearchKnowledgeTool(task.signal,
+      searchKnowledge: createSearchKnowledgeTool(client, task.signal,
         messages.filter(({ role }) => role === "user").slice(-6).map((message) => messageText(message, "\n"))),
       aktualnyCzas,
       generujObraz: createImageTool(apiKey!, request.signal),
       czytajPdf: createPdfTool(documents.get(PDF_TYPE)),
-      arkusze: createSpreadsheetTool(request, documents.get(XLSX_TYPE), sheetLinks),
+      arkusze: createSpreadsheetTool(request, session, documents.get(XLSX_TYPE), sheetLinks),
       pogoda, waluty, swieta, wikipedia, kalkulator, czas,
       oswiadczeniaZdrowotneUE,
-      notatki: createNotesTool(request),
+      notatki: createNotesTool(session),
       ...(zapiszProfil ? { zapiszProfil } : {}),
       diagnostyka: createDiagnosticsTool(chatModel.modelId, (): string[] => Object.keys(tools), chatStepLimit),
     } satisfies Record<Exclude<ChatToolName, "zapiszProfil">, unknown>);
@@ -267,7 +267,6 @@ export async function chatResponse(
     let summaryStep: number | undefined;
     let toolFailureStep: number | undefined;
     let hitStepLimit = false;
-    let knowledgeSearched = false;
     const result = streamText({
       model: trackedModel,
       tools,
@@ -458,7 +457,6 @@ export async function chatResponse(
         }
         if (part.type === "start-step") startedSteps++;
         if (part.type === "tool-call" && !part.invalid && part.toolName === "searchKnowledge") {
-          knowledgeSearched = true;
           reportProfileSave(controller);
         }
         if (shippingResult && startedSteps > shippingResult.step) {
@@ -540,11 +538,7 @@ export async function chatResponse(
         }
         if (part.type === "finish") {
           reportStop(controller);
-          const question = askAboutCommerce && !knowledgeSearched && part.finishReason === "stop" && !modelFailure && !task.failure && !request.signal.aborted
-            ? nextCommerceQuestion(profile ?? null, profileSaved ? proposedProfile : null, askedCommerceFields)
-            : undefined;
           reportProfileSave(controller);
-          if (question) writeChatText(controller, "commerce-profile-question", question);
         }
         controller.enqueue(part);
         if (part.type === "tool-result" && !part.dynamic && part.toolName === "wikipedia" && "url" in part.output) {

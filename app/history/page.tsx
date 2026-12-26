@@ -1,9 +1,9 @@
-import { cookies } from "next/headers";
 import Link from "next/link";
-import { redirect } from "next/navigation";
-import { SESSION_COOKIE, verifySession } from "../../lib/server/session";
+import { requirePageSession } from "../../lib/server/page-auth.ts";
 import { listConversations } from "../../lib/supabase";
 import ConversationList from "./conversation-list";
+
+export const dynamic = "force-dynamic";
 
 export const metadata = { title: "Historia rozmów | Mój chatbot" };
 
@@ -16,10 +16,9 @@ const numberFormat = new Intl.NumberFormat("pl-PL");
 const plural = new Intl.PluralRules("pl-PL");
 
 export default async function HistoryPage() {
-  const cookieStore = await cookies();
-  if (!verifySession(cookieStore.get(SESSION_COOKIE)?.value)) redirect("/");
+  const { client } = await requirePageSession("/history");
 
-  const conversations = await listConversations().catch(() => null);
+  const conversations = await listConversations(client).catch(() => null);
   return (
     <main className="workspace history-workspace">
       <header className="chat-header history-header">

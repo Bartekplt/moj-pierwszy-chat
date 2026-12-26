@@ -10,7 +10,8 @@ import { POST } from "../app/api/agent/route.ts";
 import { DELETE as deleteHistory } from "../app/api/history/[id]/route.ts";
 import { DELETE as clearProfile, GET as readProfile, PATCH as editProfile } from "../app/api/profile/route.ts";
 import { chatToolLabels, markChatInterrupted, prepareAgentMessages } from "../lib/chat.ts";
-import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
+import { cookieForSession, cookieName, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { requestUser } from "../lib/server/auth.ts";
 import { chatResponse } from "../lib/server/agent-chat.ts";
 import { generatePicture, validateImagePrompt } from "../lib/server/image-generation.ts";
 import { imageFailureMessages } from "../lib/image-errors.ts";
@@ -19,13 +20,13 @@ import { extractUserProfile, profileInstructions, sanitizeUserProfile } from "..
 
 // Dane i odpowiedzi testowe; bez .env i bez prawdziwych wywołań modeli.
 process.env.NODE_ENV = "test";
-process.env.CHAT_PASSWORD = "test-only-password";
-process.env.SESSION_SECRET = "test-only-session-secret-with-at-least-32-characters";
+await initializeAuth();
+process.env.SHEET_CONFIRMATION_SECRET = "test-only-secret-for-sheet-confirmations";
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/chat-model";
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
 const imageUrl = `data:image/png;base64,${png}`;
-const headers = () => ({ "Content-Type": "application/json", Origin: "http://localhost", Cookie: `${SESSION_COOKIE}=${createSession()}` });
+const headers = () => ({ "Content-Type": "application/json", Origin: "http://localhost", Cookie: cookieForSession() });
 const request = (body, extraHeaders = {}) => new Request("http://localhost/api/agent", {
   method: "POST", headers: { ...headers(), ...extraHeaders }, body: JSON.stringify(body),
 });
@@ -48,7 +49,7 @@ function streamReply({ name, input = {}, id = "call-1", sources = [], prefixText
   });
 }
 function client(browserRequests = [], sessionHeaders = headers(), onFinish, handler = async (request) =>
-  chatResponse(request, await request.json())) {
+  chatResponse(request, await request.json(), await requestUser(request))) {
   return new Chat({ onFinish, transport: new DefaultChatTransport({
     api: "/api/agent",
     prepareSendMessagesRequest: ({ messages }) => ({ body: { mode: "chat", messages: prepareAgentMessages(messages) } }),
@@ -162,10 +163,10 @@ test("narzędzia codzienne działają przez czat, a Wikipedia i rejestr UE dodaj
   assert.equal(outputs.diagnostyka.limitKrokow, 10);
   assert.deepEqual(outputs.diagnostyka.narzedzia.sort(), Object.keys(chatToolLabels).filter((name) => name !== "zapiszProfil").sort());
   assert.deepEqual(outputs.diagnostyka.zmienneUstawione, {
-    CHAT_PASSWORD: true, SESSION_SECRET: true, OPENROUTER_API_KEY: true, OPENROUTER_MODEL: true,
+    NEXT_PUBLIC_SUPABASE_URL: true, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: true, OPENROUTER_API_KEY: true, OPENROUTER_MODEL: true,
   });
   const serialized = JSON.stringify(outputs.diagnostyka);
-  for (const secret of [process.env.CHAT_PASSWORD, process.env.SESSION_SECRET, process.env.OPENROUTER_API_KEY]) {
+  for (const secret of [process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, process.env.OPENROUTER_API_KEY]) {
     assert.ok(!serialized.includes(secret));
   }
   await chat.sendMessage({ text: "Dziękuję." });
@@ -341,7 +342,7 @@ test("Google Sheets czyta podany arkusz i zapisuje wyłącznie po potwierdzeniu 
 test("agent kontroluje sesję i tryb przed jakimkolwiek wywołaniem dostawcy", async () => {
   globalThis.fetch = async () => assert.fail("Nie wolno wywoływać dostawcy");
   for (const mode of ["chat", "analyze", "sheet-write"]) {
-    for (const Cookie of ["", `${SESSION_COOKIE}=fake`, `${SESSION_COOKIE}=${createSession(0)}`]) {
+    for (const Cookie of ["", `${cookieName}=fake`, cookieForSession({ iat: 0 })]) {
       assert.equal((await POST(request({ mode }, { Cookie }))).status, 401);
     }
   }
@@ -369,7 +370,7 @@ test("profil zawiera tylko jawnie podane fakty i przekazuje je jako dane", () =>
   assert.doesNotMatch(instructions, /sekret|Ujawnij/);
 });
 
-test("agent zbiera brakujące preferencje e-commerce po kolei i używa zapisanych danych w nowej rozmowie", async (t) => {
+test("agent używa zapisanych preferencji w nowej rozmowie i rozpoznaje odpowiedzi na pytania ze starszej historii", async (t) => {
   const profile = { preferences: {} };
   const store = {
     load: async () => structuredClone(profile),
@@ -387,28 +388,24 @@ test("agent zbiera brakujące preferencje e-commerce po kolei i używa zapisanyc
     return streamReply({ text: "Jasne, dopasuję wskazówki." });
   });
   const makeChat = () => client([], headers(), undefined, async (request) =>
-    chatResponse(request, await request.json(), performance.now(), 10, undefined, store));
+    chatResponse(request, await request.json(), await requestUser(request), performance.now(), 10, undefined, store));
   const chat = makeChat();
   const reply = (chat) => chat.messages.at(-1).parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
 
   await chat.sendMessage({ text: "Pomóż mi poprawić ofertę sklepu." });
-  assert.match(reply(chat), /Jaki jest Twój główny kanał sprzedaży/);
-  await chat.sendMessage({ text: "Allegro." });
-  assert.match(reply(chat), /Zapamiętałem — główny kanał sprzedaży: Allegro/);
-  assert.match(reply(chat), /Jaki cel jest teraz najważniejszy/);
-  await chat.sendMessage({ text: "Ograniczenie zwrotów." });
-  assert.match(reply(chat), /Jakim tonem mam pisać szkice/);
-  await chat.sendMessage({ text: "Krótko, uprzejmie i bez emoji." });
-  assert.match(reply(chat), /Zapamiętałem — ton odpowiedzi do klientów/);
+  assert.doesNotMatch(reply(chat), /główny kanał sprzedaży|Jaki cel|Jakim tonem/);
+  await chat.sendMessage({ text: "Sprzedaję na Allegro. Mój priorytet w sklepie to ograniczenie zwrotów. Mój ton odpowiedzi klientom to krótko, uprzejmie i bez emoji." });
+  assert.match(reply(chat), /Zapamiętałem/);
   assert.deepEqual(profile.preferences, {
-    sales_channel: "Allegro", business_priority: "Ograniczenie zwrotów", customer_reply_tone: "Krótko, uprzejmie i bez emoji",
+    sales_channel: "Allegro", business_priority: "ograniczenie zwrotów", customer_reply_tone: "krótko, uprzejmie i bez emoji",
   });
+  assert.deepEqual(extractUserProfile("Allegro.", "sales_channel").preferences, { sales_channel: "Allegro" });
 
   const freshChat = makeChat();
   await freshChat.sendMessage({ text: "Pomóż z ofertą i odpowiedzią do klienta." });
   assert.match(instructions.at(-1), /Allegro/);
-  assert.match(instructions.at(-1), /Ograniczenie zwrotów/);
-  assert.match(instructions.at(-1), /Krótko, uprzejmie i bez emoji/);
+  assert.match(instructions.at(-1), /ograniczenie zwrotów/i);
+  assert.match(instructions.at(-1), /krótko, uprzejmie i bez emoji/i);
   assert.doesNotMatch(reply(freshChat), /główny kanał sprzedaży|Jaki cel|Jakim tonem/);
   assert.deepEqual(extractUserProfile("Moje hasło to losowa próba.", "sales_channel"), { preferences: {} });
   assert.deepEqual(extractUserProfile("Krótko opisz produkt", "customer_reply_tone"), { preferences: {} });
@@ -421,12 +418,8 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
       ? { shortCircuit: true, url: "data:text/javascript,export%20%7B%7D" }
       : next(specifier, context);
   } });
-  process.env.SUPABASE_URL = "https://supabase.test";
-  process.env.SUPABASE_SECRET_KEY = "test-only-supabase-key";
   t.after(() => {
     hook.deregister();
-    delete process.env.SUPABASE_URL;
-    delete process.env.SUPABASE_SECRET_KEY;
   });
 
   const conversationId = randomUUID();
@@ -447,6 +440,8 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
   let profileReads = 0;
   let profileWrites = 0;
   let profileEdits = 0;
+  let conversationTitle = null;
+  let conversationExists = false;
   const storedProfile = { name: null, preferences: { sales_channel: "Allegro" } };
   t.mock.method(globalThis, "fetch", async (url, options) => {
     const address = new URL(url);
@@ -490,23 +485,28 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
     }
     assert.equal(address.hostname, "supabase.test");
     assert.equal(options.cache, "no-store");
-    assert.equal(new Headers(options.headers).get("apikey"), "test-only-supabase-key");
+    const requestHeaders = new Headers(options.headers);
+    assert.equal(requestHeaders.get("apikey"), "test-publishable-key");
+    assert.match(requestHeaders.get("authorization"), /^Bearer ey/);
+    const values = options.body ? JSON.parse(options.body) : null;
+    for (const row of Array.isArray(values) ? values : values ? [values] : []) {
+      assert.equal(Object.hasOwn(row, "user_id"), false);
+    }
+    const select = address.searchParams.get("select");
+
     if (address.pathname.endsWith("/user_profiles")) {
       if (options.method === "PATCH") {
-        const values = JSON.parse(options.body);
-        profileEdits++;
         if (address.searchParams.get("or") !== null) {
-          assert.equal(address.searchParams.get("or"), "(name.not.is.null,preferences.not.is.null)");
           assert.deepEqual(values, { name: null, preferences: {} });
           Object.assign(storedProfile, values);
           return new Response(null, { status: 204 });
         }
-        if (Object.hasOwn(values, "preferences")) {
-          const previous = JSON.parse(address.searchParams.get("preferences").slice(3));
+        const previous = address.searchParams.get("preferences");
+        if (values.name === "Ola" || values.preferences?.business_priority) profileWrites++;
+        else profileEdits++;
+        if (previous !== null) {
           if (profileEdits === 2) storedProfile.preferences.interests = "rowery";
-          if (JSON.stringify(previous) !== JSON.stringify(storedProfile.preferences)) return Response.json([]);
-        } else {
-          assert.equal(address.searchParams.get("name"), "eq.Ola");
+          if (JSON.stringify(JSON.parse(previous.slice(3))) !== JSON.stringify(storedProfile.preferences)) return Response.json([]);
         }
         Object.assign(storedProfile, values);
         return Response.json([{ name: storedProfile.name }]);
@@ -514,58 +514,68 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
       profileReads++;
       return Response.json([storedProfile]);
     }
-    if (address.pathname.endsWith("/rpc/save_user_profile")) {
-      profileWrites++;
-      const patch = JSON.parse(options.body);
-      if (patch.p_name === null) {
-        assert.deepEqual(patch.p_preferences, { business_priority: "ograniczenie zwrotów" });
-      } else {
-        assert.deepEqual(patch, { p_name: "Ola", p_preferences: { response_style: "krótkie odpowiedzi" } });
-        storedProfile.name = patch.p_name;
-      }
-      Object.assign(storedProfile.preferences, patch.p_preferences);
-      return Response.json(true);
-    }
-    if (address.pathname.endsWith("/rpc/save_chat_turn")) {
-      assert.equal(modelFinished, true);
-      const row = JSON.parse(options.body);
-      writes.push(row);
-      if (saved.has(row.p_message_id)) return Response.json(false);
-      saved.set(row.p_message_id, row);
-      return Response.json(true);
-    }
-    if (address.pathname.endsWith("/rpc/delete_chat_conversation")) {
-      deleteCalls++;
-      assert.deepEqual(JSON.parse(options.body), { p_conversation_id: conversationId });
-      const existed = saved.size > 0;
-      saved.clear();
-      return Response.json(existed);
-    }
+
     if (address.pathname.endsWith("/conversations")) {
-      if (address.searchParams.get("chat_key")) {
+      if (options.method === "POST") {
+        assert.equal(values.chat_key, conversationId);
+        assert.equal(values.title, null);
+        conversationExists = true;
+        return Response.json({ id: databaseConversationId, title: null });
+      }
+      if (options.method === "PATCH") {
+        assert.equal(modelFinished, true);
+        assert.equal(address.searchParams.get("id"), `eq.${databaseConversationId}`);
+        assert.equal(address.searchParams.get("title"), "is.null");
+        conversationTitle = values.title;
+        return new Response(null, { status: 204 });
+      }
+      if (options.method === "DELETE") {
         assert.equal(address.searchParams.get("chat_key"), `eq.${conversationId}`);
-        assert.equal(address.searchParams.get("order"), null);
-      } else {
-        assert.equal(address.searchParams.get("order"), "created_at.desc,id.desc");
+        deleteCalls++;
+        if (!conversationExists) return Response.json([]);
+        saved.clear();
+        conversationTitle = null;
+        conversationExists = false;
+        return Response.json([{ id: databaseConversationId }]);
       }
-      if (address.searchParams.get("select") === "id::text,chat_key,title,created_at,messages(count)") {
-        if (!saved.size) return Response.json([]);
+      if (select === "id::text,chat_key,title,created_at,messages(count)") {
+        if (conversationTitle === null) return Response.json([]);
         return Response.json([{ id: databaseConversationId, chat_key: conversationId,
-          title: saved.get(messageId).p_title, created_at: "2026-12-09T12:00:00Z", messages: [{ count: 2 }] }]);
+          title: conversationTitle, created_at: "2026-12-09T12:00:00Z", messages: [{ count: saved.size * 2 }] }]);
       }
-      if (address.searchParams.get("select") === "chat_key") return Response.json(saved.size ? [{ chat_key: conversationId }] : []);
-      assert.equal(address.searchParams.get("select"), "id::text,chat_key");
-      return Response.json([{ id: databaseConversationId, chat_key: conversationId }]);
+      if (select === "id::text,title") {
+        assert.equal(address.searchParams.get("chat_key"), `eq.${conversationId}`);
+        return Response.json(conversationExists ? [{ id: databaseConversationId, title: conversationTitle }] : []);
+      }
+      assert.equal(select, "id::text,chat_key,title");
+      return Response.json([{ id: databaseConversationId, chat_key: conversationId, title: conversationTitle }]);
     }
+
     assert.equal(address.pathname, "/rest/v1/messages");
-    assert.equal(address.searchParams.get("order"), "position.asc");
+    if (options.method === "POST") {
+      assert.equal(modelFinished, true);
+      assert.equal(values.length, 2);
+      assert.deepEqual(values.map(({ role }) => role), ["user", "assistant"]);
+      assert.ok(values.every(({ conversation_id }) => conversation_id === databaseConversationId));
+      assert.equal(values[1].turn_key, null);
+      assert.equal(Number(values[1].position), Number(values[0].position) + 1);
+      const rows = values.map((value, index) => ({ ...value, id: index === 0 ? "9007199254740994" : assistantId }));
+      writes.push(rows);
+      saved.set(rows[0].turn_key, rows);
+      return new Response(null, { status: 201 });
+    }
     assert.equal(address.searchParams.get("conversation_id"), `eq.${databaseConversationId}`);
-    assert.equal(address.searchParams.get("select"), "id::text,turn_key,role,content,position");
-    const row = saved.get(messageId);
-    return Response.json([
-      { id: "9007199254740994", turn_key: messageId, role: "user", content: row.p_user_content, position: 1 },
-      { id: assistantId, turn_key: null, role: "assistant", content: row.p_assistant_content, position: 2 },
-    ]);
+    if (address.searchParams.has("turn_key")) {
+      const row = saved.get(address.searchParams.get("turn_key").slice(3));
+      return Response.json(row ? [{ id: row[0].id }] : []);
+    }
+    if (select === "position::text") {
+      assert.equal(address.searchParams.get("order"), "position.desc");
+      const row = [...saved.values()].at(-1)?.[1];
+      return Response.json(row ? [{ position: row.position }] : []);
+    }
+    assert.equal(select, "id::text,turn_key,role,content,position::text");
+    return Response.json([...saved.values()].flat());
   });
 
   assert.equal((await POST(request(body, { Cookie: "" }))).status, 401);
@@ -580,19 +590,19 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
     assert.match(stream, /"persisted":true/);
   }
   assert.equal(saved.size, 1);
-  assert.equal(writes.length, 2);
+  assert.equal(writes.length, 1);
   assert.equal(titleCalls, 1);
-  assert.equal(writes[0].p_title, "Ocena zdjęcia produktu");
-  assert.deepEqual({ ...writes[0], p_title: null }, writes[1]);
-  assert.equal(writes[0].p_conversation_id, conversationId);
+  assert.equal(conversationTitle, "Ocena zdjęcia produktu");
+  assert.equal(writes[0][0].turn_key, messageId);
   const { loadConversation, listConversations } = await import("../lib/supabase.ts");
-  const conversation = { id: conversationId, messages: [
+  const { client } = await requestUser(request(body));
+  const conversation = { id: conversationId, title: "Ocena zdjęcia produktu", messages: [
     { id: messageId, role: "user", parts: [{ type: "text", text: "Oceń zdjęcie produktu.\n[obraz]" }] },
     { id: assistantId, role: "assistant", parts: [{ type: "text", text: "Na zdjęciu widać produkt." }] },
   ] };
-  assert.deepEqual(await loadConversation(), conversation);
-  assert.deepEqual(await loadConversation(conversationId), conversation);
-  assert.deepEqual(await listConversations(), [{ id: conversationId, title: "Ocena zdjęcia produktu",
+  assert.deepEqual(await loadConversation(client), conversation);
+  assert.deepEqual(await loadConversation(client, conversationId), conversation);
+  assert.deepEqual(await listConversations(client), [{ id: conversationId, title: "Ocena zdjęcia produktu",
     createdAt: "2026-12-09T12:00:00Z", messageCount: 2 }]);
   const profileTurn = (text) => request({ mode: "chat", conversationId, newConversation: false,
     messages: [{ id: randomUUID(), role: "user", parts: [{ type: "text", text }] }] });
@@ -601,7 +611,7 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
   const readProfileResponse = await POST(profileTurn("Co o mnie wiesz?"));
   assert.match(await readProfileResponse.text(), /Masz na imię Ola/);
   assert.equal(profileWrites, 1);
-  assert.equal(profileReads, 4);
+  assert.equal(profileReads, 5);
   assert.deepEqual(storedProfile.preferences, { sales_channel: "Allegro", response_style: "krótkie odpowiedzi" });
   const profileEditRequest = (change, sessionHeaders = headers()) => new Request("http://localhost/api/profile", {
     method: "PATCH", headers: sessionHeaders, body: JSON.stringify(change),
@@ -611,7 +621,7 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
   assert.equal((await editProfile(profileEditRequest(changeName, { ...headers(), Origin: "https://obca.example" }))).status, 403);
   assert.equal((await editProfile(profileEditRequest({ field: "preference", key: "response_style", value: "hasło testowe" }))).status, 422);
   assert.equal(profileEdits, 0);
-  assert.equal(profileReads, 4);
+  assert.equal(profileReads, 5);
   assert.equal((await editProfile(profileEditRequest(changeName))).status, 204);
   const removeStyle = { field: "preference", key: "response_style", value: null };
   assert.equal((await editProfile(profileEditRequest(removeStyle))).status, 204);
@@ -637,9 +647,11 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
   assert.equal((await deleteHistory(deleteRequest({ ...headers(), Origin: "https://obca.example" }), context)).status, 403);
   assert.equal(deleteCalls, 0);
   assert.equal((await deleteHistory(deleteRequest(), context)).status, 204);
-  assert.equal((await deleteHistory(deleteRequest(), context)).status, 204);
+  const missing = await deleteHistory(deleteRequest(), context);
+  assert.equal(missing.status, 404);
+  assert.equal(await missing.text(), "Nie znaleziono");
   assert.equal(deleteCalls, 2);
-  assert.deepEqual(await listConversations(), []);
+  assert.deepEqual(await listConversations(client), []);
 });
 
 test("narzędzie obrazu przekazuje plik do UI i tylko krótki tekst do modelu", async () => {
@@ -914,7 +926,7 @@ for (const { label, rain, limit, expectedTools } of [
     });
 
     const chat = limit ? client([], headers(), undefined, async (request) =>
-      chatResponse(request, await request.json(), performance.now(), limit)) : client();
+      chatResponse(request, await request.json(), await requestUser(request), performance.now(), limit)) : client();
     await chat.sendMessage({ text: boothRequest });
     const answer = chat.messages.at(-1);
     const text = answer.parts.filter((part) => part.type === "text").map((part) => part.text).join("");

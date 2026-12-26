@@ -1,8 +1,8 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { JWT } from "google-auth-library";
 import { z } from "zod";
 import { cellValue, changeRange, GOOGLE_PREVIEW, sheetChange, sheetRange, spreadsheetId, type SheetChange } from "../spreadsheets.ts";
-import { signSheetConfirmation } from "./session.ts";
+import type { AuthSession } from "./auth.ts";
 import { SpreadsheetError } from "./spreadsheet-error.ts";
 
 const confirmationLifetime = 5 * 60_000;
@@ -103,7 +103,19 @@ function valuesHash(values: unknown) {
   return createHash("sha256").update(JSON.stringify(values)).digest("hex");
 }
 
-export async function prepareGoogleWrite(request: Request, change: SheetChange, signal?: AbortSignal) {
+function confirmationKey() {
+  const secret = process.env.SHEET_CONFIRMATION_SECRET;
+  return secret && Buffer.byteLength(secret) >= 32 ? secret : null;
+}
+
+function signSheetConfirmation(secret: string, session: AuthSession, payload: string) {
+  return createHmac("sha256", secret).update("sheet-confirmation-v2\0")
+    .update(session.userId).update("\0").update(session.sessionId).update("\0").update(payload).digest();
+}
+
+export async function prepareGoogleWrite(session: AuthSession | undefined, change: SheetChange, signal?: AbortSignal) {
+  const secret = confirmationKey();
+  if (!session || !secret) throw new SpreadsheetError("Brak konfiguracji potwierdzania zmian w Google Sheets.");
   if (!changeRange(change.zakres, change.wartosci)) throw new SpreadsheetError("Wartości muszą odpowiadać zakresowi, maksymalnie 50 komórek.");
   const sheet = openGoogleSheet(change.id, signal);
   const [{ nazwa }, przed] = await Promise.all([sheet.list(), sheet.values(change.karta, change.zakres, true)]);
@@ -111,10 +123,10 @@ export async function prepareGoogleWrite(request: Request, change: SheetChange, 
     expiration: Date.now() + confirmationLifetime, change, beforeHash: valuesHash(przed),
   })).toString("base64url");
   return { typ: GOOGLE_PREVIEW, ...change, nazwa, przed,
-    potwierdzenie: `${payload}.${signSheetConfirmation(request, payload).toString("base64url")}` };
+    potwierdzenie: `${payload}.${signSheetConfirmation(secret, session, payload).toString("base64url")}` };
 }
 
-export async function googleWriteResponse(request: Request, body: object) {
+export async function googleWriteResponse(request: Request, body: object, session: AuthSession) {
   const input = z.object({ mode: z.literal("sheet-write"), confirmation: z.string().max(150_000) }).strict().safeParse(body);
   function error(message: string, status: number) {
     return Response.json({ error: message }, { status, headers: { "Cache-Control": "no-store" } });
@@ -124,7 +136,9 @@ export async function googleWriteResponse(request: Request, body: object) {
   const match = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(input.data.confirmation);
   if (!match) return error(expired, 400);
   const signature = Buffer.from(match[2], "base64url");
-  if (!timingSafeEqual(signature, signSheetConfirmation(request, match[1]))) return error(expired, 400);
+  const secret = confirmationKey();
+  if (!secret) return error("Brak konfiguracji potwierdzania zmian w Google Sheets.", 503);
+  if (!timingSafeEqual(signature, signSheetConfirmation(secret, session, match[1]))) return error(expired, 400);
   let result: z.infer<typeof confirmation>;
   try {
     result = confirmation.parse(JSON.parse(Buffer.from(match[1], "base64url").toString("utf8")));

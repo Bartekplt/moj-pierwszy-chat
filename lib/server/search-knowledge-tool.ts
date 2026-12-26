@@ -1,3 +1,4 @@
+import type { UserDatabase } from "./auth.ts";
 import { APICallError, tool } from "ai";
 import { z } from "zod";
 import { ChatToolError } from "./chat-task.ts";
@@ -5,7 +6,7 @@ import { isKnowledgeSourceEligible } from "../knowledge-sources.ts";
 import { documentKnowledgeCompany, resolveKnowledgeCompany, sameKnowledgeCompany } from "./knowledge-companies.ts";
 import { productPriceSearchQuery } from "./knowledge-search-queries.ts";
 
-export function createSearchKnowledgeTool(signal: AbortSignal, userTurns: string[]) {
+export function createSearchKnowledgeTool(db: UserDatabase, signal: AbortSignal, userTurns: string[]) {
   let nextReference = 1;
   let catalog: ReturnType<typeof import("../supabase.ts").loadKnowledgeDocumentOpenings> | undefined;
   return tool({
@@ -25,7 +26,7 @@ export function createSearchKnowledgeTool(signal: AbortSignal, userTurns: string
       let stage = "source_catalog";
       try {
         const { loadKnowledgeDocumentOpenings, matchKnowledgeChunks } = await import("../supabase.ts");
-        catalog ??= loadKnowledgeDocumentOpenings(searchSignal);
+        catalog ??= loadKnowledgeDocumentOpenings(db, searchSignal);
         const documents = await catalog;
         const provenance = new Map(documents.map(({ id, title, opening }) =>
           [id, documentKnowledgeCompany(title, opening, company)]));
@@ -42,7 +43,7 @@ export function createSearchKnowledgeTool(signal: AbortSignal, userTurns: string
           ? await createKnowledgeEmbedder(searchSignal)([question, priceQuery])
           : [await embedKnowledgeQuestion(question, searchSignal)];
         stage = "search";
-        const batches = await Promise.all(embeddings.map((embedding) => matchKnowledgeChunks(embedding, searchSignal, allowed)));
+        const batches = await Promise.all(embeddings.map((embedding) => matchKnowledgeChunks(db, embedding, searchSignal, allowed)));
         const matches = batches.flat()
           .filter(({ documentId, similarity }) => (!allowed || allowed.includes(documentId)) && isKnowledgeSourceEligible(similarity))
           .sort((left, right) => right.similarity - left.similarity);

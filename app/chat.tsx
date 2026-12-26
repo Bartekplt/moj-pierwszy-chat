@@ -2,16 +2,18 @@
 
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type FileUIPart } from "ai";
-import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import MessageAnalysis from "./analysis";
+import ProfileOnboarding, { type OnboardingResult } from "./profile-onboarding";
 import GeneratedImageView from "./generated-image";
 import SpreadsheetResult from "./spreadsheet-result";
 import CurrencyResult from "./currency-result";
-import ThemeSwitch from "./theme-switch";
+import ChatNavigation from "./chat-navigation";
+import styles from "./chat-layout.module.css";
+import { leaveProtectedScreen } from "./session-screen";
 import ToolSteps from "./tool-steps";
 import KnowledgeSources from "./knowledge-sources";
-import { chatSaveError, conversationHref, markChatInterrupted, prepareAgentMessages, type ChatMessage } from "../lib/chat";
+import { chatSaveError, conversationHref, conversationNotFound, markChatInterrupted, prepareAgentMessages, type ChatMessage } from "../lib/chat";
 import { IMAGE_PROMPTS, imageFailureToShow, isGeneratedImage, matchesImageType, photoSelectionError } from "../lib/images";
 import { DOCUMENT_INPUT_ERROR, DOCUMENT_LIMIT, DOCUMENT_REQUEST_ERROR, DOCUMENT_TYPES, documentType, matchesDocumentType } from "../lib/documents";
 
@@ -25,7 +27,7 @@ const transport = new DefaultChatTransport<ChatMessage>({
     if (typeof body === "string" && DOCUMENT_TYPES.some((type) => body.includes(`data:${type};base64,`)) &&
         new Blob([body]).size > 4_400_000) throw new Error(DOCUMENT_REQUEST_ERROR);
     const response = await fetch(url, options);
-    if (response.status === 401) window.location.replace("/");
+    if (response.status === 401) window.location.replace("/login");
     return response;
   },
 });
@@ -33,14 +35,20 @@ const transport = new DefaultChatTransport<ChatMessage>({
 const elapsedSeconds = new Intl.NumberFormat("pl-PL", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
 export default function Chat({ initialConversationId, initialMessages, initialConversationExists = false,
-  historyUnavailable = false, initialProfileName = null }: {
+  historyUnavailable = false, initialProfileName = null, initialConversationTitle, needsOnboarding, accountEmail, googleProfile }: {
   initialConversationId: string;
   initialMessages: ChatMessage[];
   initialConversationExists?: boolean;
   historyUnavailable?: boolean;
   initialProfileName?: string | null;
+  initialConversationTitle?: string | null;
+  needsOnboarding: boolean;
+  accountEmail?: string;
+  googleProfile: { name?: string; avatar?: string } | null;
 }) {
   const [conversationId, setConversationId] = useState(initialConversationId);
+  const [onboardingResult, setOnboardingResult] = useState<OnboardingResult | null>(null);
+  const showOnboarding = needsOnboarding && onboardingResult === null;
   const [newConversationName, setNewConversationName] = useState<string | null>(null);
   const [startingConversation, setStartingConversation] = useState(false);
   const profileName = conversationId === initialConversationId ? initialProfileName : newConversationName;
@@ -64,7 +72,12 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
     generateId: () => crypto.randomUUID(),
     transport,
     onFinish: ({ isAbort, message }) => {
-      if (message.metadata?.persisted) persistedConversationId.current = conversationId;
+      if (message.metadata?.persisted) {
+        persistedConversationId.current = conversationId;
+        if (window.location.pathname === "/") {
+          window.history.replaceState(null, "", conversationHref(conversationId));
+        }
+      }
       if (isAbort && stopRequested.current) setMessages((history) => markChatInterrupted(history, message));
     },
   });
@@ -80,7 +93,7 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
     conversation.current?.scrollTo({ top: conversation.current.scrollHeight });
   }, [messages, status, generating]);
 
-  const errorMessage = error && (error.message === chatSaveError || error.message.startsWith("Brak konfiguracji:") ||
+  const errorMessage = error && (error.message === chatSaveError || error.message === conversationNotFound || error.message.startsWith("Brak konfiguracji:") ||
       [DOCUMENT_REQUEST_ERROR, DOCUMENT_INPUT_ERROR].includes(error.message))
     ? error.message
     : messages.some((item) => item.parts.some((part) => part.type === "file" && part.mediaType.startsWith("image/") && item.role === "user"))
@@ -101,9 +114,9 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
     stop();
     try {
       const response = await fetch("/api/logout", { method: "POST" });
-      if (!response.ok) throw new Error("Wylogowanie nie powiodło się");
+      if (!response.ok && response.status !== 401) throw new Error("Wylogowanie nie powiodło się");
       setMessages([]);
-      window.location.replace("/");
+      leaveProtectedScreen();
     } catch {
       setLogoutError("Nie udało się wyjść. Spróbuj ponownie.");
       setLeaving(false);
@@ -130,7 +143,7 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
       setStartingConversation(false);
     }
     const id = crypto.randomUUID();
-    window.history.replaceState(null, "", conversationHref(id));
+    window.history.replaceState(null, "", "/?new=1");
     setNewConversationName(name);
     setConversationId(id);
     setMode("chat");
@@ -208,41 +221,37 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
   }
 
   return (
-    <main className={`workspace${mode === "chat" ? " workspace-chat" : ""}`}>
-      <header className="chat-header">
-        <div className="brand">
-          <span className="chat-mark" aria-hidden="true" />
-          <div>
-            <h1>Mój chatbot</h1>
-            <p>Asystent do codziennej pracy w e-commerce.</p>
-          </div>
+    <main className={styles.shell} data-mode={mode}>
+      <ChatNavigation title={mode === "analysis" ? "Analiza JSON" : (
+        conversationId === initialConversationId ? initialConversationTitle?.trim() || "Czat" : "Nowa rozmowa"
+      )} name={googleProfile?.name || accountEmail || "Konto"} avatar={googleProfile?.avatar}
+        disableNew={waiting || leaving} disableLogout={leaving || generating || startingConversation}
+        leaving={leaving} onNew={startConversation} onLogout={logout} />
+      <div className={styles.content}>
+        <div className={styles.modeBar}>
+          <nav className={styles.modes} aria-label="Tryb pracy">
+            <button type="button" aria-pressed={mode === "chat"} disabled={waiting || leaving}
+              onClick={() => setMode("chat")}>Zwykły czat</button>
+            <button type="button" aria-pressed={mode === "analysis"} disabled={waiting || leaving}
+              onClick={() => setMode("analysis")}>Analiza JSON</button>
+          </nav>
+          <button type="button" className={styles.mobileNew} aria-label="Nowa rozmowa" disabled={waiting || leaving}
+            onClick={startConversation}><span aria-hidden="true">+</span> Nowa<span className={styles.mobileNewFull}>rozmowa</span></button>
         </div>
-        <div className="header-actions">
-          <Link className="workspace-link" href="/history" prefetch={false}>Historia</Link>
-          <Link className="workspace-link" href="/profile" prefetch={false}>Profil</Link>
-          <Link className="workspace-link" href="/upload" prefetch={false}>Baza wiedzy</Link>
-          <Link className="workspace-link" href="/dashboard">Podróże</Link>
-          <ThemeSwitch />
-          <button className="secondary" type="button" onClick={logout} disabled={leaving || generating || startingConversation}>
-            {leaving ? "Wychodzę…" : "Wyjdź"}
-          </button>
-        </div>
-      </header>
-      <nav className="mode-switch" aria-label="Tryb pracy">
-        <button type="button" className={mode === "chat" ? "" : "secondary"} aria-pressed={mode === "chat"}
-          disabled={waiting || leaving} onClick={() => setMode("chat")}>Zwykły czat</button>
-        <button type="button" className={mode === "analysis" ? "" : "secondary"} aria-pressed={mode === "analysis"}
-          disabled={waiting || leaving} onClick={() => setMode("analysis")}>Analiza JSON</button>
-        <button type="button" className="secondary" disabled={waiting || leaving} onClick={startConversation}>Nowa rozmowa</button>
-      </nav>
-      {logoutError && <p className="error" role="alert">{logoutError}</p>}
+        {logoutError && <p className={`error ${styles.logoutError}`} role="alert">{logoutError}</p>}
       {mode === "analysis" ? <MessageAnalysis leaving={leaving} /> : <div className="chat-panel">
-      <section ref={conversation} className="conversation" aria-label="Rozmowa" role="log" aria-live="polite" aria-busy={waiting}>
-        {messages.length === 0 && (
+      <section ref={conversation} className="conversation" aria-label="Rozmowa" role={showOnboarding ? undefined : "log"}
+        aria-live={showOnboarding ? undefined : "polite"} aria-busy={waiting}>
+        <div className={styles.transcript}>
+        {showOnboarding && <ProfileOnboarding onComplete={setOnboardingResult} />}
+        {!showOnboarding && messages.length === 0 && (
           <div className="conversation-empty">
             <span className="chat-mark" aria-hidden="true" />
             <h2>{profileName ? `Cześć, ${profileName}!` : "Cześć!"}</h2>
-            <p>{profileName ? "W czym mogę Ci dziś pomóc?" : "Jak mam się do Ciebie zwracać? Napisz np. „Mam na imię Ola”."}</p>
+            <p>W czym mogę Ci dziś pomóc?</p>
+            {onboardingResult && <p className="onboarding-status" role="status">
+              {onboardingResult === "saved" ? "Odpowiedzi zapisane w profilu." : "Profil jest już uzupełniony."}
+            </p>}
           </div>
         )}
         {messages.map((item) => (
@@ -321,8 +330,10 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
             )}
           </div>
         ))}
+        </div>
       </section>
       <div className="composer-panel">
+      <div className={styles.composerBody}>
       {historyBlocked && <p className="error" role="alert">Nie udało się wczytać historii. Odśwież stronę lub wybierz „Nowa rozmowa”.</p>}
       {waiting && (
         <p className="activity" role="status">
@@ -352,6 +363,8 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
             </button>
           )}
         </div>
+        <details className={styles.tools}>
+          <summary><span className={styles.chevron} aria-hidden="true" /> Załączniki i obrazy</summary>
         <div className="image-suggestions" role="group" aria-label="Podpowiedzi opisów obrazu">
           <small>Pomysły na obraz — kliknij, aby wstawić opis:</small>
           {IMAGE_PROMPTS.map((suggestion) => (
@@ -382,6 +395,7 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
             onClick={() => void generatePicture()}>Wygeneruj obraz</button>
           <small>Zdjęcie: JPG, PNG, WebP do 4 MB. Dokument: PDF lub XLSX do 2 MB. Opis obrazu: do 500 znaków.</small>
         </div>
+        </details>
         {attachment && <div className="photo-preview">
           {attachment.mediaType.startsWith("image/")
             ? <img className="photo-thumbnail" src={attachment.url} alt="Wybrane zdjęcie" />
@@ -390,7 +404,9 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
         </div>}
       </form>
       </div>
+      </div>
       </div>}
+      </div>
     </main>
   );
 }

@@ -1,3 +1,4 @@
+import type { AuthSession } from "./auth.ts";
 import { tool } from "ai";
 import { z } from "zod";
 import { cellRows, GOOGLE_PREVIEW, rangeInput, sheetName, spreadsheetId, XLSX_RESULT } from "../spreadsheets.ts";
@@ -6,7 +7,7 @@ import { openGoogleSheet, prepareGoogleWrite } from "./google-sheets.ts";
 import { createWorkbookReader } from "./xlsx.ts";
 import { SpreadsheetError } from "./spreadsheet-error.ts";
 
-export function createSpreadsheetTool(request: Request, document: ChatDocument | undefined, googleIds: Set<string>) {
+export function createSpreadsheetTool(request: Request, session: AuthSession | undefined, document: ChatDocument | undefined, googleIds: Set<string>) {
   const workbook = createWorkbookReader(document);
   return tool({
     description: "Czyta i edytuje arkusz. Dla XLSX używaj ostatniego załącznika, dla Google arkusza wskazanego linkiem użytkownika. " +
@@ -34,7 +35,7 @@ export function createSpreadsheetTool(request: Request, document: ChatDocument |
           return await workbook.edit(karta!, zakres!, wartosci!, signal);
         }
         if (operacja === "edycja") {
-          return await prepareGoogleWrite(request, { id: id!, karta: karta!, zakres: zakres!, wartosci: wartosci! }, signal);
+          return await prepareGoogleWrite(session, { id: id!, karta: karta!, zakres: zakres!, wartosci: wartosci! }, signal);
         }
         const sheet = openGoogleSheet(id!, signal);
         if (operacja === "karty") return await sheet.list();

@@ -3,12 +3,11 @@ import test from "node:test";
 import { validateAnalysis } from "../lib/analysis.ts";
 import { analysisSchema } from "../lib/server/analysis.ts";
 import { POST } from "../app/api/agent/route.ts";
-import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
+import { cookieForSession, cookieName, initializeAuth } from "./supabase-auth-fixture.mjs";
 
 // Nie wczytujemy .env. Wszystkie odpowiedzi, także katalog modeli, są lokalne.
 process.env.NODE_ENV = "test";
-process.env.CHAT_PASSWORD = "test-only-password";
-process.env.SESSION_SECRET = "test-only-session-secret-with-at-least-32-characters";
+await initializeAuth();
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/model";
 globalThis.fetch = async () => { throw new Error("Prawdziwa sieć zabroniona"); };
@@ -16,7 +15,7 @@ globalThis.fetch = async () => { throw new Error("Prawdziwa sieć zabroniona"); 
 const valid = { category: "sales", priority: "normal", draft: "Dziękuję za wiadomość.", needs_review: true };
 const headers = () => ({
   "Content-Type": "application/json", Origin: "http://localhost",
-  Cookie: `${SESSION_COOKIE}=${createSession()}`,
+  Cookie: cookieForSession(),
 });
 const offerMessage = "Czy dostanę ofertę hurtową na suplementy dla psów?";
 const request = (body = { message: offerMessage }, options = {}) => new Request("http://localhost/api/agent", {
@@ -77,7 +76,7 @@ test("walidacja schematu jest ścisła i używana przez AI SDK", async () => {
 test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", async (t) => {
   await t.test("odrzuca brak, fałszerstwo i wygaśnięcie sesji przed siecią", async () => {
     globalThis.fetch = async () => assert.fail("Nie wolno wykonywać żądań");
-    for (const cookie of ["", `${SESSION_COOKIE}=fake`, `${SESSION_COOKIE}=${createSession(0)}`]) {
+    for (const cookie of ["", `${cookieName}=fake`, cookieForSession({ iat: 0 })]) {
       const response = await POST(request(undefined, { headers: { ...headers(), Cookie: cookie } }));
       assert.equal(response.status, 401);
     }
@@ -167,7 +166,7 @@ test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", a
         assert.equal(Object.hasOwn(call, field), false, field);
       }
       const modelInput = JSON.stringify(call);
-      for (const secret of [process.env.OPENROUTER_API_KEY, process.env.CHAT_PASSWORD, process.env.SESSION_SECRET]) {
+      for (const secret of [process.env.OPENROUTER_API_KEY, process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY]) {
         assert.equal(modelInput.includes(secret), false);
       }
     }

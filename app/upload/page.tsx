@@ -1,16 +1,16 @@
-import { cookies } from "next/headers";
 import Link from "next/link";
-import { redirect } from "next/navigation";
-import { SESSION_COOKIE, verifySession } from "../../lib/server/session";
+import { requirePageSession } from "../../lib/server/page-auth.ts";
 import { listKnowledgeDocuments } from "../../lib/supabase";
 import UploadForm from "./upload-form";
+
+export const dynamic = "force-dynamic";
 
 export const metadata = { title: "Baza wiedzy | Mój chatbot" };
 
 export default async function UploadPage() {
-  if (!verifySession((await cookies()).get(SESSION_COOKIE)?.value)) redirect("/");
+  const { client } = await requirePageSession("/upload");
 
-  const documents = await listKnowledgeDocuments().catch(() => null);
+  const documents = await listKnowledgeDocuments(client).catch(() => null);
 
   return (
     <main className="workspace upload-workspace">

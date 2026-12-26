@@ -34,9 +34,12 @@ export function commerceQuestionField(text: string) {
   return commercePreferenceFields.find((key) => text.trimEnd().endsWith(commercePreferences[key].question));
 }
 
-export function nextCommerceQuestion(profile: UserProfile | null, confirmed: UserProfile | null, asked: readonly CommercePreference[]) {
-  const field = commercePreferenceFields.find((key) => !profile?.preferences[key] && !confirmed?.preferences[key] && !asked.includes(key));
-  return field ? commercePreferences[field].question : undefined;
+export function isEmptyStoredProfile(profile: { name: string | null; preferences: unknown } | null) {
+  if (!profile) return true;
+  return !profile.name && (profile.preferences === null || (
+    typeof profile.preferences === "object" && !Array.isArray(profile.preferences) &&
+    Object.keys(profile.preferences).length === 0
+  ));
 }
 
 const preferenceFields = {
@@ -57,14 +60,8 @@ const valueFormat = /^[\p{L}\p{M}][\p{L}\p{M} ,’'-]{0,89}$/u;
 const nameFormat = /^\p{Lu}\p{Ll}{1,23}(?:[-’']\p{Lu}?\p{Ll}{1,23})?$/u;
 const spokenName = /^(?:mam na imię|moje imię to|nazywam się|mów do mnie)\s+(.+)$/iu;
 const cityFormat = /^(?:[\p{L}\p{M}’'-]+\s+){0,3}[\p{L}\p{M}’'-]+$/u;
-const commerceTopic = /(?<!\p{L})(?:e[ -]?commerce|sklep\p{L}*|sprzedaż\p{L}*|sprzedaj\p{L}*|allegro|shopify|amazon\p{L}*|marż\p{L}*|klient\p{L}*|zamówie\p{L}*|zwrot\p{L}*|ofert\p{L}*)(?!\p{L})/iu;
 const declinesProfileQuestion = /(?<!\p{L})(?:nie wiem|nie chcę|nie pytaj|nie odpowiem|nie podam|pomiń|pytaj później)(?!\p{L})/iu;
 const asksForTask = /(?<!\p{L})(?:napisz|opisz|policz|wyszukaj|podaj|pokaż|przygotuj|zrób)(?!\p{L})/iu;
-
-export function shouldAskCommerceQuestion(text: string, answeredPreference: boolean) {
-  return !optOut.test(text) && !declinesProfileQuestion.test(text) &&
-    (answeredPreference || commerceTopic.test(text) || /^(?:cześć|hej|dzień dobry)[.!\s]*$/iu.test(text.trim()));
-}
 
 function safeValue(raw: unknown) {
   if (typeof raw !== "string") return undefined;

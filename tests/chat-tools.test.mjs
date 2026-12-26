@@ -4,7 +4,7 @@ import { czas, getCurrentTime, kalkulator } from "../lib/server/chat-tools.ts";
 import { createNotesTool } from "../lib/server/notes-tool.ts";
 import { pogoda, swieta, waluty, wikipedia } from "../lib/server/public-data-tools.ts";
 import { oswiadczeniaZdrowotneUE } from "../lib/server/health-claims-tool.ts";
-import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
+import { randomUUID } from "node:crypto";
 
 const execute = (tool, input) => tool.execute(tool.inputSchema.parse(input), { toolCallId: "test", messages: [] });
 
@@ -33,18 +33,15 @@ test("lokalne narzędzia walidują argumenty i zwracają po polsku błędy oblic
 });
 
 test("notatki są widoczne w kolejnych żądaniach jednej sesji i odizolowane od pozostałych", async () => {
-  process.env.CHAT_PASSWORD = "notes-test-password";
-  process.env.SESSION_SECRET = "notes-test-secret-long-enough-for-session";
-  const token = createSession();
-  const notesTool = (cookie) => createNotesTool(new Request("http://localhost/api/agent", {
-    headers: cookie ? { Cookie: `${SESSION_COOKIE}=${cookie}` } : {},
-  }));
+  const userId = randomUUID();
+  const token = { userId, sessionId: randomUUID() };
+  const notesTool = createNotesTool;
   assert.equal(notesTool(token).inputSchema.safeParse({ operacja: "zapisz" }).success, false);
   assert.equal(notesTool(token).inputSchema.safeParse({ operacja: "pokaz", tresc: "nadmiar" }).success, false);
   assert.equal((await execute(notesTool(token), { operacja: "zapisz", tresc: "  Sprawdzić stan.  " })).zapisano, true);
   const result = await execute(notesTool(token), { operacja: "pokaz" });
   assert.equal(result.notatki[0].tresc, "Sprawdzić stan.");
-  assert.deepEqual((await execute(notesTool(createSession()), { operacja: "pokaz" })).notatki, []);
+  assert.deepEqual((await execute(notesTool({ userId, sessionId: randomUUID() }), { operacja: "pokaz" })).notatki, []);
   assert.match((await execute(notesTool(), { operacja: "pokaz" })).blad, /Sesja wygasła/);
 });
 

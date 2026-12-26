@@ -1,19 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { POST } from "../app/api/dashboard/route.ts";
-import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
+import { cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
 import { getMonthlyCurrencyRate } from "../lib/server/nbp-rates.ts";
 import { readTravelEvents, travelStreamType } from "../lib/travel-dashboard-stream.ts";
 
-process.env.CHAT_PASSWORD = "test-only-password";
-process.env.SESSION_SECRET = "test-only-session-secret-with-at-least-32-characters";
+await initializeAuth();
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/model";
 
 const query = { city: "Tokio", date: "2026-12-31" };
 const request = (body = query, { authenticated = true, origin = "http://localhost", accept = "application/json" } = {}) => new Request("http://localhost/api/dashboard", {
   method: "POST",
-  headers: { Origin: origin, "Content-Type": "application/json", Accept: accept, ...(authenticated && { Cookie: `${SESSION_COOKIE}=${createSession()}` }) },
+  headers: { Origin: origin, "Content-Type": "application/json", Accept: accept, ...(authenticated && { Cookie: cookieForSession() }) },
   body: JSON.stringify(body),
 });
 const holiday = (date, name, nationalHoliday = true) => ({ date, name, nationalHoliday, subdivisionCodes: null, holidayTypes: ["Public"] });

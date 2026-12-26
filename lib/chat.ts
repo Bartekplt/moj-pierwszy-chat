@@ -3,6 +3,8 @@ import type { UIMessage } from "ai";
 import { DOCUMENT_TYPES } from "./documents.ts";
 
 export const chatIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+export const conversationNotFound = "Nie znaleziono";
+
 export const chatSaveError = "Nie udało się zapisać rozmowy. Odpowiedź może zniknąć po odświeżeniu strony.";
 
 export function conversationHref(id: string) {

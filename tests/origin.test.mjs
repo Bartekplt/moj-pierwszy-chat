@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isSameOrigin } from "../lib/server/session.ts";
+import { isSameOrigin } from "../lib/server/origin.ts";
 
-const request = (headers, url = "http://localhost:3000/api/login") => new Request(url, {
+const request = (headers, url = "http://localhost:3000/api/logout") => new Request(url, {
   method: "POST", headers,
 });
 
@@ -41,7 +41,7 @@ test("podrobiony forwarded host i nieprawidłowy Host nie omijają kontroli", ()
 
 test("HTTPS w produkcji i żądania bez nagłówka Host zachowują ścisłe porównanie", () => {
   assert.equal(isSameOrigin(request({ Host: "chat.example", Origin: "https://chat.example" },
-    "https://internal.example/api/login")), true);
+    "https://internal.example/api/logout")), true);
   assert.equal(isSameOrigin(request({ Origin: "http://localhost:3000" })), true);
   assert.equal(isSameOrigin(request({ Origin: "http://127.0.0.1:3000" })), false);
 });

@@ -4,19 +4,18 @@ import test from "node:test";
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { POST as chat } from "../app/api/agent/route.ts";
-import { createSession, SESSION_COOKIE } from "../lib/server/session.ts";
+import { cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
 import { MAX_IMAGE_BYTES } from "../lib/images.ts";
 import { stubChatPersistence } from "./stub-chat-persistence.mjs";
 
 // Wyłącznie dane testowe, bez .env i bez prawdziwych wywołań OpenRouter.
 process.env.NODE_ENV = "test";
-process.env.CHAT_PASSWORD = "test-only-password";
-process.env.SESSION_SECRET = "test-only-session-secret-with-at-least-32-characters";
+await initializeAuth();
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/requested-model";
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
 const photo = { type: "file", mediaType: "image/png", filename: "test.png", url: `data:image/png;base64,${png}` };
-const headers = () => ({ "Content-Type": "application/json", Origin: "http://localhost", Cookie: `${SESSION_COOKIE}=${createSession()}` });
+const headers = () => ({ "Content-Type": "application/json", Origin: "http://localhost", Cookie: cookieForSession() });
 const request = (path, body, extraHeaders = {}) => new Request(`http://localhost${path}`, {
   method: "POST", headers: { ...headers(), ...extraHeaders }, body: JSON.stringify(body),
 });

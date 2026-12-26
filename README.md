@@ -157,23 +157,9 @@ Przed dodaniem zdalnego adresu sprawdź właściciela repozytorium; nie wysyłaj
 Commit powinien mieć Twoją skonfigurowaną nazwę i adres autora z GitHub (może być adresem `noreply` z ustawień konta). Nie potrzebujesz podawać tokenu ani hasła w rozmowie.
 
 Po zapisaniu kodu we własnym repozytorium wybierz je w Vercel → Add New → Project → Import Git Repository.
-Framework: Next.js; Root Directory: `./`; Node.js: `24.x`. Włącz automatyczne udostępnianie systemowych zmiennych Vercel — limiter korzysta z `VERCEL`, `VERCEL_ENV` i `VERCEL_PROJECT_PRODUCTION_URL` (w preview z `VERCEL_URL`). Są dostarczane przez platformę; nie dodawaj ich ręcznie jako sekretów.
-W panelu zmiennych projektu ustaw dla Production (oraz Preview, jeżeli go używasz) wyłącznie własne wartości:
-
-- `OPENROUTER_API_KEY`
-- `OPENROUTER_MODEL`
-- `CHAT_PASSWORD`
-- `SESSION_SECRET`
-
-Nie importuj pliku `.env.local` do repozytorium. W panelu Vercel wpisuj wartości bez otaczających cudzysłowów używanych w składni pliku `.env`.
-Dla produkcji użyj osobnego losowego sekretu sesji. Wygeneruj go lokalnie i przenieś bezpośrednio do panelu Vercel, bez wklejania do rozmowy.
-Po zmianach zmiennych wykonaj nowe wdrożenie. Przed uznaniem linku za gotowy skonfiguruj wymaganą regułę Firewalla `chat-login` opisaną poniżej — bez niej logowanie pozostanie zablokowane.
-
-Na **wdrożonym adresie HTTPS** sprawdź kolejno: ekran hasła w prywatnym oknie, odrzucenie błędnego hasła, wejście poprawnym, utrzymanie logowania po odświeżeniu i „Wyjdź” (także po ponownym odświeżeniu).
-Sprawdź też `401` z `/api/agent` bez cookie oraz flagi `HttpOnly`, `SameSite=Strict`, `Secure` w cookie. Te próby nie wymagają wywołania modelu.
-Na koniec właściciel aplikacji wykonuje jeden test wiadomości i historii rozmowy; może on naliczyć koszt OpenRouter. Dopiero po tych sprawdzeniach link jest gotowy do udostępnienia.
-
-Źródła: [Node.js na Vercel](https://vercel.com/docs/functions/runtimes/node-js/node-js-versions), [import repozytorium](https://vercel.com/docs/git), [zmienne środowiskowe](https://vercel.com/docs/environment-variables).
+Framework: Next.js; Root Directory: `./`; Node.js: `24.x`.
+Ustaw na Vercelu zmienne opisane w sekcji konfiguracji lokalnej. Po zmianie zmiennych publicznych wykonaj nowe wdrożenie.
+Na adresie HTTPS sprawdź rejestrację, zalogowanie, powrót do czatu po odświeżeniu i wylogowanie. POST do `/api/agent` bez ciasteczka powinien zwrócić `401`.
 
 ## Konfiguracja lokalna
 
@@ -182,51 +168,26 @@ Wzór nazw zmiennych znajduje się w `.env.example`:
 
 - `OPENROUTER_API_KEY`: klucz OpenRouter, wyłącznie na serwerze.
 - `OPENROUTER_MODEL`: identyfikator wybranego modelu.
-- `CHAT_PASSWORD`: własne, trudne do odgadnięcia hasło warsztatowe.
-- `SESSION_SECRET`: kryptograficznie losowy sekret, co najmniej 32 bajty. Został wygenerowany lokalnie i dopisany do `.env.local` bez wyświetlania wartości. Nie zastępuj go hasłem warsztatowym ani nie dopisuj `NEXT_PUBLIC_`.
+- `NEXT_PUBLIC_SUPABASE_URL` i `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` określają projekt Supabase używany przez przeglądarkę i serwer.
+- `SHEET_CONFIRMATION_SECRET` to osobny losowy sekret o długości co najmniej 32 bajtów, wymagany do potwierdzania zapisów do Google Sheets.
 
-Uzupełnij `CHAT_PASSWORD` po znaku `=`. Jeśli hasło zawiera spacje lub `#`, umieść je w podwójnych cudzysłowach. Nie wklejaj sekretów do rozmowy ani do repozytorium.
+W ustawieniach Supabase Auth włącz logowanie i rejestrację e-mailem oraz ustaw minimalną długość hasła na co najmniej 8 znaków.
+Jeśli projekt wymaga potwierdzania adresów, dodaj `http://127.0.0.1:3000/login/confirm` i odpowiedni adres wdrożenia do listy dozwolonych przekierowań. Użytkownik przechodzi do czatu po potwierdzeniu e-maila w przeglądarce użytej do rejestracji.
+Dla logowania Google dodaj do dozwolonych przekierowań Supabase adres aplikacji zakończony ścieżką `/auth/callback` dla każdego używanego środowiska. Dane dostawcy Google konfiguruje się w Supabase Auth.
+Historia rozmów, wiadomości i profil korzystają z sesji użytkownika. Polityki RLS w Supabase ograniczają dostęp do własnych wierszy. Baza wiedzy również korzysta z sesji użytkownika. Dodane dokumenty i wyniki wyszukiwania są widoczne na koncie właściciela.
+
 Po edycji uruchom ponownie `npm run dev`. Adres: http://127.0.0.1:3000.
 `.gitignore` wyklucza `.env*` poza pustym wzorem `.env.example`.
 
 ## Ochrona
 
-Hasło jest sprawdzane tylko na serwerze. Cookie zawiera losowy identyfikator, datę wystawienia i wygaśnięcia oraz podpis HMAC-SHA256; nie zawiera hasła.
-Sesja wygasa po 8 godzinach. Cookie ma `HttpOnly`, `SameSite=Strict`, `Path=/` i w produkcji `Secure` (wymagany HTTPS).
-Zmiana hasła lub sekretu unieważnia istniejące podpisy. Brak hasła albo zbyt krótki/brakujący sekret blokuje dostęp.
-`/api/agent` sprawdza cookie przed parsowaniem wiadomości i użyciem OpenRouter. Brak lub niepoprawna sesja daje `401`.
+Supabase Auth sprawdza adres e-mail i hasło. Serwer ustala tożsamość z podpisanego tokenu sesji. Next.js odświeża sesję w `proxy.ts`, a strony sprawdzające sesję renderują się przy każdym żądaniu.
+Strony aplikacji przekierowują niezalogowanych na `/login`. Endpointy zwracają `401` bez zweryfikowanej sesji przed odczytem bazy lub użyciem modelu.
 Żądania POST muszą mieć nagłówek `Origin` zgodny z protokołem i nagłówkiem `Host` żądania (włącznie z portem). Dzięki temu lokalne `127.0.0.1:3000` działa także wtedy, gdy Next.js użyje wewnętrznie `localhost`. Dowolny `X-Forwarded-Host` nie jest zaufany; proxy musi zachować prawidłowy Host i protokół. Brak Origin lub obce pochodzenie są odrzucane.
 
-Przycisk „Wyjdź” przerywa bieżący strumień, usuwa cookie i czyści rozmowę w tej karcie.
-Sesje są bezstanowe: usunięcie cookie z przeglądarki nie unieważnia jego wcześniej skopiowanej kopii — ta wygasa po 8 godzinach albo po zmianie hasła/sekretu.
-
-## Limit prób i hosting
-
-Lokalny tryb `npm run dev` dopuszcza 5 prób logowania na minutę, łącznie dla procesu, także poprawnych lub pustych.
-Szósta zwraca `429` i `Retry-After`. Restart lub inny proces zeruje lokalny licznik — **to nie jest globalna ochrona hostingu**.
-
-Na Vercel kod korzysta z `@vercel/firewall`, bez awaryjnego przechodzenia na licznik lokalny.
-Przed udostępnieniem aplikacji skonfiguruj w panelu projektu:
-
-1. Firewall → Configure → New Rule.
-2. Warunek `@vercel/firewall`, Rate limit ID: `chat-login`.
-3. Limit **5 żądań na 60 sekund**, akcja blokująca/`429`; bez dodatkowych filtrów wykluczających logowanie.
-4. Zapisz, przejrzyj zmiany i opublikuj regułę. Dla preview włącz Protection Bypass for Automation i systemowe zmienne Vercel zgodnie z dokumentacją.
-5. Ustaw cztery zmienne z `.env.example` jako sekrety projektu. Dla hostingu wygeneruj osobny `SESSION_SECRET`.
-
-Limiter Vercel działa per IP i region, współdzieląc licznik między instancjami w regionie; nie jest jednym globalnym licznikiem wszystkich regionów.
-Brak reguły, błąd lub niedostępność Firewalla zwraca `503` i blokuje logowanie. W produkcji zaufanym hostem usługi jest `VERCEL_PROJECT_PRODUCTION_URL`. Techniczny `VERCEL_URL` może być chroniony przez Standard Deployment Protection i przekierowywać do logowania Vercel. Preview używa własnego `VERCEL_URL`, bez przechodzenia na domenę produkcyjną; wymaga konfiguracji Protection Bypass for Automation zgodnie z dokumentacją SDK. `x-real-ip` pochodzi z infrastruktury Vercel.
-Na innym hostingu produkcyjnym logowanie jest celowo zablokowane do czasu dodania współdzielonego limitera/WAF; nie wystarczy licznik w pamięci ani samo ustawienie flagi.
-Konfiguracja reguły na prawdziwym hostingu wymaga ręcznego sprawdzenia — lokalne testy jej nie publikują.
-
-Źródła: [Next.js — sesje i autoryzacja](https://nextjs.org/docs/app/guides/authentication), [Vercel — Rate Limiting SDK](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting-sdk).
+Przycisk „Wyloguj” kończy bieżącą sesję Supabase i usuwa jej ciasteczka. Limit prób logowania i rejestracji obsługuje Supabase Auth.
 
 ## Sprawdzenia
 
-`npm test` używa wyłącznie danych testowych i podmienionej sieci, bez czytania `.env.local` i bez płatnych wywołań.
-Sprawdza błędne i poprawne hasło, brak konfiguracji, atrybuty cookie, wygasłe i zmodyfikowane sesje, wyjście, `401` bez sesji, obcy Origin, limit prób oraz odmowę logowania w produkcji bez działającego Firewalla.
-Wcześniejsze testy czatu nadal sprawdzają strumieniowanie i historię na danych testowych.
-`npm run build` sprawdza kompilację aplikacji i TypeScript.
-
-Ręcznie w przeglądarce sprawdź po ustawieniu hasła: odrzucenie złego hasła, wejście poprawnym, odświeżenie bez ponownego logowania, „Wyjdź” i ponowne wyświetlenie ekranu hasła po odświeżeniu.
-Te czynności nie wymagają wysyłania wiadomości do modelu. Na HTTPS sprawdź również `Secure` w narzędziach przeglądarki i faktyczny limit reguły Firewalla.
+`npm test` sprawdza między innymi odrzucanie braku sesji i niepoprawnego tokenu przez API.
+`npm run build` sprawdza kompilację i TypeScript.

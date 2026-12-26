@@ -1,28 +1,31 @@
 import { randomUUID } from "node:crypto";
-import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
-import { chatIdPattern, conversationHref } from "../lib/chat";
-import { AUTH_CONFIGURATION_ERROR, isAuthConfigured, SESSION_COOKIE, verifySession } from "../lib/server/session.ts";
-import { loadConversation, loadUserProfile } from "../lib/supabase";
+import { notFound } from "next/navigation";
+import { chatIdPattern } from "../lib/chat";
+import { loadGoogleProfile } from "../lib/server/google-profile.ts";
+import { requirePageSession } from "../lib/server/page-auth.ts";
+import { isEmptyStoredProfile, sanitizeUserProfile } from "../lib/server/user-profile.ts";
+import { loadConversation, loadStoredUserProfile } from "../lib/supabase";
 import Chat from "./chat";
-import Login from "./login";
+
+export const dynamic = "force-dynamic";
 
 export default async function Home({ searchParams }: PageProps<"/">) {
-  const cookieStore = await cookies();
-  if (!isAuthConfigured()) return <Login configurationError={AUTH_CONFIGURATION_ERROR} />;
-  if (!verifySession(cookieStore.get(SESSION_COOKIE)?.value)) return <Login />;
+  const { client, session } = await requirePageSession("/");
   const params = await searchParams;
-  if (params.new === "1") redirect(conversationHref(randomUUID()));
-  if (params.conversation !== undefined &&
-      (typeof params.conversation !== "string" || !chatIdPattern.test(params.conversation))) redirect("/history");
   const requestedId = params.conversation;
-  const emptyId = requestedId ?? randomUUID();
-  const [conversation, profile] = await Promise.all([
-    loadConversation(requestedId).catch(() => undefined),
-    loadUserProfile().catch(() => null),
+  if (requestedId !== undefined && (typeof requestedId !== "string" || !chatIdPattern.test(requestedId))) notFound();
+  const draft = requestedId === undefined && params.new === "1";
+  const conversation = draft ? null : await loadConversation(client, requestedId).catch(() => undefined);
+  if (requestedId && conversation === null) notFound();
+
+  const [storedProfile, googleProfile] = await Promise.all([
+    loadStoredUserProfile(client).catch(() => undefined),
+    loadGoogleProfile({ client, session }),
   ]);
-  const id = conversation?.id ?? emptyId;
-  return <Chat key={id} initialConversationId={id} initialMessages={conversation?.messages ?? []}
+  const profile = storedProfile ? sanitizeUserProfile(storedProfile.name, storedProfile.preferences) : null;
+  const needsOnboarding = storedProfile !== undefined && isEmptyStoredProfile(storedProfile);
+  const id = conversation?.id ?? requestedId ?? randomUUID();
+  return <Chat key={`${session.userId}:${id}`} initialConversationId={id} initialMessages={conversation?.messages ?? []}
     initialConversationExists={Boolean(conversation)} historyUnavailable={conversation === undefined}
-    initialProfileName={profile?.name ?? null} />;
+    initialConversationTitle={conversation?.title} initialProfileName={profile?.name ?? null} needsOnboarding={needsOnboarding} accountEmail={session.email} googleProfile={googleProfile} />;
 }

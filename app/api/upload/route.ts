@@ -3,7 +3,8 @@ import {
   isKnowledgeDocumentId, knowledgeChunkingModes, knowledgeInputError, knowledgeUploadStreamType, splitKnowledgeContent,
   type KnowledgeUploadEvent, type KnowledgeUploadStage,
 } from "../../../lib/knowledge-base.ts";
-import { hasRequestSession, isSameOrigin } from "../../../lib/server/session.ts";
+import { requestUser } from "../../../lib/server/auth.ts";
+import { isSameOrigin } from "../../../lib/server/origin.ts";
 
 export const maxDuration = 120;
 
@@ -27,7 +28,8 @@ function json(body: object, status: number) {
 }
 
 export async function POST(request: Request) {
-  if (!hasRequestSession(request)) {
+  const auth = await requestUser(request);
+  if (!auth) {
     return json({ error: "Sesja wygasła. Wróć do czatu i zaloguj się ponownie." }, 401);
   }
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
@@ -39,6 +41,7 @@ export async function POST(request: Request) {
   const error = knowledgeInputError(title, content);
   if (error) return json({ error }, 422);
 
+  const { client } = auth;
   const trimmedTitle = title.trim();
   const canceled = new AbortController();
   const signal = AbortSignal.any([request.signal, canceled.signal, AbortSignal.timeout(90_000)]);
@@ -47,8 +50,8 @@ export async function POST(request: Request) {
   let hasStaging: boolean;
   try {
     db = await import("../../../lib/supabase.ts");
-    const currentIds = await db.findKnowledgeDocumentIds(trimmedTitle, signal);
-    hasStaging = await db.hasKnowledgeUploadStorage(signal);
+    const currentIds = await db.findKnowledgeDocumentIds(client, trimmedTitle, signal);
+    hasStaging = await db.hasKnowledgeUploadStorage(client, signal);
     if (!hasStaging && (currentIds.length > 0 || replaceIds.length > 0)) return json({ error: setupError }, 503);
     const confirmedIds = new Set(replaceIds);
     if (currentIds.length !== confirmedIds.size || currentIds.some((id) => !confirmedIds.has(id))) {
@@ -71,15 +74,15 @@ export async function POST(request: Request) {
       const embed = createKnowledgeEmbedder(signal);
       const embeddings = await embed(chunks);
       failureMessage = "Nie udało się uzupełnić embeddingów wcześniejszych fragmentów. Dokument nie został dodany. Spróbuj ponownie.";
-      await db.fillMissingKnowledgeEmbeddings(embed, signal);
+      await db.fillMissingKnowledgeEmbeddings(client, embed, signal);
 
       stage = "save";
       failureMessage = undefined;
       progress(stage);
       const rows = chunks.map((content, index) => ({ content, embedding: embeddings[index] }));
       const result = hasStaging
-        ? await db.saveKnowledgeDocument(trimmedTitle, rows, replaceIds, signal)
-        : await db.saveNewKnowledgeDocument(trimmedTitle, rows, signal);
+        ? await db.saveKnowledgeDocument(client, trimmedTitle, rows, replaceIds, signal)
+        : await db.saveNewKnowledgeDocument(client, trimmedTitle, rows, signal);
       if (result === "conflict") {
         return { type: "error", stage, message: "W międzyczasie zmieniła się wersja dokumentu. Odśwież listę i ponów import, aby potwierdzić aktualną wersję." };
       }
@@ -118,7 +121,8 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
-  if (!hasRequestSession(request)) return json({ error: "Sesja wygasła. Wróć do czatu i zaloguj się ponownie." }, 401);
+  const auth = await requestUser(request);
+  if (!auth) return json({ error: "Sesja wygasła. Wróć do czatu i zaloguj się ponownie." }, 401);
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
 
   const id = new URL(request.url).searchParams.get("id");
@@ -126,7 +130,7 @@ export async function DELETE(request: Request) {
 
   try {
     const { deleteKnowledgeDocument } = await import("../../../lib/supabase.ts");
-    if (await deleteKnowledgeDocument(id)) return new Response(null, { status: 204, headers });
+    if (await deleteKnowledgeDocument(auth.client, id)) return new Response(null, { status: 204, headers });
     return json({ error: "Tej wersji dokumentu nie ma już w bazie. Odśwież listę." }, 404);
   } catch (error) {
     const message = error instanceof Error && error.name === "KnowledgeUploadSetupError"

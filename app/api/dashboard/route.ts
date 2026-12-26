@@ -1,4 +1,5 @@
-import { hasRequestSession, isSameOrigin } from "../../../lib/server/session.ts";
+import { requestSession } from "../../../lib/server/auth.ts";
+import { isSameOrigin } from "../../../lib/server/origin.ts";
 import { loadTravelDashboard, travelInput, type TravelDashboardEvent } from "../../../lib/server/travel-dashboard.ts";
 import { travelStreamType } from "../../../lib/travel-dashboard-stream.ts";
 
@@ -11,7 +12,7 @@ function json(body: unknown, status = 200) {
 }
 
 export async function POST(request: Request) {
-  if (!hasRequestSession(request)) return json({ error: "Zaloguj się ponownie, żeby sprawdzić podróż." }, 401);
+  if (!await requestSession(request)) return json({ error: "Zaloguj się ponownie, żeby sprawdzić podróż." }, 401);
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
   const result = travelInput.safeParse(await request.json().catch(() => null));
   if (!result.success) return json({ error: "Podaj poprawną datę i nazwę miasta. Do porównania wpisz dwa różne miasta." }, 400);
