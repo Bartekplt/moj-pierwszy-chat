@@ -29,7 +29,7 @@ export default async function BriefingsPage() {
       {briefings?.length === 0 && <p className="history-empty">Nie ma jeszcze zapisanych briefingów.</p>}
       {briefings && briefings.length > 0 && (
         <ol className="briefing-history">
-          {briefings.map((briefing) => <li key={briefing.id}><BriefingEntry briefing={briefing} /></li>)}
+          {briefings.map((briefing) => <li key={briefing.id}><BriefingEntry briefing={briefing} collapsible /></li>)}
         </ol>
       )}
     </main>

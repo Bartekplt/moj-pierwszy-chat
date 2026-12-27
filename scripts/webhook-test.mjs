@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { loadEnvFile } from "node:process";
 
 const event = {
@@ -11,15 +12,21 @@ const event = {
 };
 
 async function main() {
-  try {
-    loadEnvFile(".env.local");
-  } catch {
-    console.error("Nie udało się wczytać pliku .env.local.");
-    process.exitCode = 1;
-    return;
+  const badSecret = process.argv[2] === "--bad-secret";
+  const badData = process.argv[2] === "--bad-data";
+  const expectedStatus = badSecret ? 401 : badData ? 400 : null;
+
+  if (!badSecret) {
+    try {
+      loadEnvFile(".env.local");
+    } catch {
+      console.error("Nie udało się wczytać pliku .env.local.");
+      process.exitCode = 1;
+      return;
+    }
   }
 
-  const secret = process.env.WEBHOOK_SECRET;
+  const secret = badSecret ? `test-nieprawidlowy-${randomUUID()}` : process.env.WEBHOOK_SECRET;
   if (!secret) {
     console.error("Brakuje zmiennej WEBHOOK_SECRET.");
     process.exitCode = 1;
@@ -31,7 +38,7 @@ async function main() {
     response = await fetch("http://localhost:3000/api/webhook", {
       method: "POST",
       headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
-      body: JSON.stringify(event),
+      body: JSON.stringify(badData ? { event_id: event.event_id, data: event.data } : event),
       redirect: "error",
       signal: AbortSignal.timeout(65_000),
     });
@@ -49,7 +56,9 @@ async function main() {
   } else {
     console.error("Serwer zwrócił nieczytelną odpowiedź.");
   }
-  if (!response.ok || typeof message !== "string" || !message.trim()) process.exitCode = 1;
+  const statusMatches = expectedStatus === null ? response.ok : response.status === expectedStatus;
+  if (expectedStatus !== null && !statusMatches) console.error(`Oczekiwano HTTP ${expectedStatus}.`);
+  if (!statusMatches || typeof message !== "string" || !message.trim()) process.exitCode = 1;
 }
 
 await main();

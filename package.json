@@ -11,6 +11,8 @@
     "briefing:test": "node scripts/briefing-test.mjs",
     "briefing:prod": "node scripts/briefing-test.mjs --prod",
     "webhook:test": "node scripts/webhook-test.mjs",
+    "webhook:test:bad-secret": "node scripts/webhook-test.mjs --bad-secret",
+    "webhook:test:bad-data": "node scripts/webhook-test.mjs --bad-data",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",

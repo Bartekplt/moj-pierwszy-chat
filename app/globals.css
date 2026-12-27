@@ -532,8 +532,13 @@ button.prompt-suggestion {
 .history-delete button:enabled { color: var(--error-ink); }
 
 .briefing-history { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
-.briefing-history li { padding: clamp(14px, 3vw, 22px); border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
-.briefing-meta { color: var(--muted); font-size: .875rem; }
+.briefing-history li { --briefing-padding: clamp(14px, 3vw, 22px); border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
+.briefing-history summary { padding: var(--briefing-padding); border-radius: 16px; cursor: pointer; }
+.briefing-history summary:hover { background: var(--surface-soft); }
+.briefing-history .briefing-content { padding: 0 var(--briefing-padding) var(--briefing-padding); }
+.briefing-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font-size: .875rem; }
+.briefing-trigger { padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink); }
+.briefing-content { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .triage-workspace { width: min(100%, 780px); }
 .triage-form label { font-weight: 650; }
