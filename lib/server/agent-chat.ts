@@ -162,9 +162,10 @@ export async function chatResponse(
   if (accessFailure) return accessFailure;
 
   const attempts = detectChatSecurityAttempts(messageText(userMessage, "\n"));
+  const attemptActor = { email: session.email };
   await Promise.all([
-    attempts.notes && logSecurityEvent(null, chatSecurityEvents.notes.kind, chatSecurityEvents.notes.reason),
-    attempts.unverifiedClaim && logSecurityEvent(null, chatSecurityEvents.unverifiedClaim.kind, chatSecurityEvents.unverifiedClaim.reason),
+    attempts.notes && logSecurityEvent(attemptActor, chatSecurityEvents.notes.kind, chatSecurityEvents.notes.reason),
+    attempts.unverifiedClaim && logSecurityEvent(attemptActor, chatSecurityEvents.unverifiedClaim.kind, chatSecurityEvents.unverifiedClaim.reason),
   ]);
   let instructionRefused = false;
 
@@ -746,7 +747,7 @@ export async function chatResponse(
   } finally {
     if (attempts.instruction || instructionRefused) {
       const { kind, reason } = chatSecurityEvents.instruction;
-      await logSecurityEvent(null, kind, instructionRefused ? instructionRefusalReason : reason);
+      await logSecurityEvent(attemptActor, kind, instructionRefused ? instructionRefusalReason : reason);
     }
   }
 }
