@@ -1,4 +1,4 @@
-const protectedPages = new Set(["/", "/history", "/profile", "/dashboard", "/upload", "/missions", "/misje", "/email-triage", "/briefing"]);
+const protectedPages = new Set(["/", "/history", "/profile", "/dashboard", "/upload", "/missions", "/misje", "/email-triage", "/briefing", "/briefings"]);
 const internalOrigin = "https://app.invalid";
 
 export function isProtectedPage(pathname: string) {

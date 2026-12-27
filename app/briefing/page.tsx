@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { formatBriefing, formatBriefingTime } from "../../lib/briefing.ts";
+import BriefingEntry from "../briefing-entry";
 import { briefingStore, BriefingError } from "../../lib/server/briefing-store.ts";
 import { requirePageSession } from "../../lib/server/page-auth.ts";
 
@@ -27,20 +27,7 @@ export default async function BriefingPage() {
         <Link className="workspace-link" href="/" prefetch={false}>Wróć do czatu</Link>
       </header>
       {briefing ? (
-        <article className="message-content" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-          <p><time dateTime={briefing.created_at}>{formatBriefingTime(briefing.created_at)}</time> · {briefing.status}</p>
-          {formatBriefing(briefing).split("\n\n").map((paragraph, index) => (
-            <p key={index}>{paragraph.split("\n").map((line, lineIndex) => {
-              const url = URL.parse(line);
-              return (
-                <span key={lineIndex}>
-                  {lineIndex > 0 && "\n"}
-                  {url?.origin === "https://news.google.com" ? <a href={line}>Otwórz wiadomość</a> : line}
-                </span>
-              );
-            })}</p>
-          ))}
-        </article>
+        <BriefingEntry briefing={briefing} />
       ) : <p>{error ?? "Nie ma jeszcze porannego briefingu."}</p>}
     </main>
   );

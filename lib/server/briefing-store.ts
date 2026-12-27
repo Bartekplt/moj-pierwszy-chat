@@ -1,6 +1,7 @@
 import "server-only";
 import { createClient } from "@supabase/supabase-js";
 import { briefingTimeZone, type BriefingSources, type BriefingStatus } from "../briefing.ts";
+import type { WebhookEvent } from "../webhook.ts";
 
 export type BriefingTrigger = "ręcznie" | "cron" | "webhook";
 
@@ -22,7 +23,7 @@ type BriefingDatabase = {
           content: string;
           status: BriefingStatus;
           trigger_type: BriefingTrigger;
-          sources: BriefingSources;
+          sources: BriefingSources | WebhookEvent;
         };
         Update: Record<never, never>;
         Relationships: [];
@@ -95,10 +96,17 @@ export function briefingStore() {
       return data;
     },
     async latest() {
-      const { data, error } = await db.from("briefings").select("content, created_at, status, sources")
+      const { data, error } = await db.from("briefings").select("content, created_at, status, sources").neq("trigger_type", "webhook")
         .order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1)
         .abortSignal(AbortSignal.timeout(8_000)).maybeSingle();
       if (error) throw new BriefingError("Nie udało się odczytać briefingu z Supabase.", 502);
+      return data;
+    },
+    async recent() {
+      const { data, error } = await db.from("briefings").select("id::text, content, created_at, status, trigger_type, sources")
+        .order("created_at", { ascending: false }).order("id", { ascending: false }).limit(20)
+        .abortSignal(AbortSignal.timeout(8_000));
+      if (error) throw new BriefingError("Nie udało się odczytać historii briefingów z Supabase.", 502);
       return data;
     },
   };

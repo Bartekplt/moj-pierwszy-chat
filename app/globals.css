@@ -531,6 +531,10 @@ button.prompt-suggestion {
 .history-delete { padding: 6px; }
 .history-delete button:enabled { color: var(--error-ink); }
 
+.briefing-history { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.briefing-history li { padding: clamp(14px, 3vw, 22px); border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
+.briefing-meta { color: var(--muted); font-size: .875rem; }
+
 .triage-workspace { width: min(100%, 780px); }
 .triage-form label { font-weight: 650; }
 .triage-form .status { margin-block: 4px 10px; }

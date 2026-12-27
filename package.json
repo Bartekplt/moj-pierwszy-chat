@@ -10,6 +10,7 @@
     "build": "next build",
     "briefing:test": "node scripts/briefing-test.mjs",
     "briefing:prod": "node scripts/briefing-test.mjs --prod",
+    "webhook:test": "node scripts/webhook-test.mjs",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
