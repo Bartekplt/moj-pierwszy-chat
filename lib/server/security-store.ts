@@ -53,12 +53,17 @@ export function securityDatabase() {
   });
 }
 
-export async function logSecurityEvent(session: AuthSession | null, kind: SecurityKind, reason: string) {
+export async function logSecurityEvent(
+  actor: Partial<Pick<AuthSession, "userId" | "email">> | null,
+  kind: SecurityKind,
+  reason: string,
+) {
   try {
     const db = securityDatabase();
     const result = await db?.from("security_events").insert({
       kind, reason,
-      ...(session && { user_id: session.userId, user_email: session.email ?? null }),
+      ...(actor?.userId && { user_id: actor.userId }),
+      ...(actor?.email && { user_email: actor.email }),
     }).abortSignal(AbortSignal.timeout(3_000));
     if (result?.error) console.error("Nie udało się zapisać zdarzenia bezpieczeństwa.");
   } catch {
