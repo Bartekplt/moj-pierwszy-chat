@@ -1,0 +1,82 @@
+.panel {
+  width: min(100%, 840px);
+  overflow-wrap: anywhere;
+}
+
+.header {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.sections {
+  display: grid;
+  gap: clamp(20px, 4vw, 32px);
+}
+
+.sections h2 {
+  margin: 0 0 12px;
+  font-size: 1.15rem;
+}
+
+.sections p {
+  margin: 0;
+}
+
+.period,
+.list {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.period,
+.list > li {
+  padding: clamp(12px, 3vw, 18px);
+}
+
+.period p + p {
+  margin-top: 6px;
+}
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.list > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.entryHeader {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 4px 16px;
+}
+
+.identity {
+  display: grid;
+  gap: 2px;
+}
+
+.detail {
+  color: var(--muted);
+  font-size: .875rem;
+}
+
+@media (min-width: 640px) {
+  .entryHeader {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 17rem);
+  }
+
+  .entryHeader > :last-child {
+    text-align: right;
+  }
+}
