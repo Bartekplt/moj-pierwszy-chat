@@ -7,3 +7,8 @@ This version has breaking changes — APIs, conventions, and file structure may 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
 
 <!-- END:nextjs-agent-rules -->
+
+## Zasady dostępu
+
+- Tabela `briefings` jest świadomym wyjątkiem. Odczyt i zapis wykonuje wyłącznie serwer z kluczem Supabase secret. Rozmowy, wiadomości i profile nadal korzystają z sesji użytkownika.
+- Endpointy automatyzacji są świadomym wyjątkiem. Najpierw sprawdzają własny sekret w nagłówku `Authorization`. Endpointy dla użytkowników najpierw sprawdzają sesję. Odmowa dostępu zwraca `401` przed wywołaniem modelu.

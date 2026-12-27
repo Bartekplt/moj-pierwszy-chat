@@ -1,6 +1,8 @@
+import { SaxesParser } from "saxes";
 import { z } from "zod";
 import { toolFailure, toolResult } from "./tool-result.ts";
 import { fetchData } from "./fetch-public-data.ts";
+import { toolTimeoutMs } from "./chat-task.ts";
 
 export const countryCode = z.string().trim().regex(/^[a-z]{2}$/i).toUpperCase();
 const geoResponse = z.object({ results: z.array(z.object({
@@ -113,4 +115,62 @@ export async function getWikipediaArticle(haslo: string, abortSignal?: AbortSign
   const extract = page.extract?.trim();
   if (!extract) return toolFailure("Artykuł w polskiej Wikipedii nie zawiera krótkiego wstępu.");
   return toolResult({ tytul: page.title, streszczenie: extract, url: `https://pl.wikipedia.org/?curid=${page.pageid}` });
+}
+
+type NewsArticle = { title: string; publisher: string; publishedAt: string; url: string };
+
+export async function getGoogleNews(topic: string, signal?: AbortSignal) {
+  const url = new URL(`https://news.google.com/rss/search?q=${encodeURIComponent(topic)}%20when%3A7d&hl=pl&gl=PL&ceid=PL:pl`);
+  const deadline = AbortSignal.timeout(toolTimeoutMs);
+  try {
+    const response = await fetch(url, {
+      cache: "no-store",
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      headers: { Accept: "application/rss+xml, application/xml, text/xml" },
+    });
+    if (!response.ok) return toolFailure("Google News nie zwrócił wiadomości.");
+
+    const articles: NewsArticle[] = [];
+    const parser = new SaxesParser({ xmlns: false });
+    const tags: string[] = [];
+    let item: Record<string, string> = {};
+    let rss = false;
+    const now = Date.now();
+    const earliest = now - 7 * 24 * 60 * 60 * 1000;
+
+    function readText(text: string) {
+      if (tags.length !== 4 || tags[2] !== "item") return;
+      const field = tags[3];
+      if (field === "title" || field === "source" || field === "pubDate" || field === "link") {
+        item[field] = (item[field] ?? "") + text;
+      }
+    }
+
+    parser.on("opentag", ({ name }) => {
+      tags.push(name);
+      if (tags.length === 2 && tags[0] === "rss" && name === "channel") rss = true;
+      if (tags.length === 3 && tags[1] === "channel" && name === "item") item = {};
+    });
+    parser.on("text", readText);
+    parser.on("cdata", readText);
+    parser.on("closetag", ({ name }) => {
+      tags.pop();
+      if (tags.length !== 2 || tags[0] !== "rss" || tags[1] !== "channel" || name !== "item") return;
+      const title = item.title?.trim();
+      const publisher = item.source?.trim();
+      const link = item.link?.trim();
+      const published = Date.parse(item.pubDate ?? "");
+      const parsed = link ? URL.parse(link) : null;
+      if (!title || !publisher || !link || !parsed || !["http:", "https:"].includes(parsed.protocol) ||
+          parsed.username || parsed.password || !Number.isFinite(published) || published < earliest || published > now) return;
+      articles.push({ title, publisher, publishedAt: new Date(published).toISOString(), url: link });
+    });
+
+    parser.write(await response.text()).close();
+    if (!rss) return toolFailure("Google News zwrócił nieprawidłowy kanał RSS.");
+    return toolResult({ articles });
+  } catch {
+    return toolFailure("Nie udało się pobrać wiadomości z Google News.");
+  }
 }

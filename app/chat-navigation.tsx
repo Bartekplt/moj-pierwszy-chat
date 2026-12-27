@@ -11,6 +11,7 @@ const destinations = [
   { href: "/upload", label: "Baza wiedzy", icon: "knowledge" },
   { href: "/email-triage", label: "Triage", icon: "triage" },
   { href: "/misje", label: "Misje", icon: "mission" },
+  { href: "/briefing", label: "Briefing", icon: "history" },
   { href: "/dashboard", label: "Podróże", icon: "travel" },
 ] as const;
 
