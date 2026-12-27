@@ -1,6 +1,5 @@
 import "server-only";
-import { createHash } from "node:crypto";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { briefingTimeZone, type BriefingSources, type BriefingStatus } from "../briefing.ts";
 import type { WebhookEvent } from "../webhook.ts";
 
@@ -10,6 +9,7 @@ const pendingWebhook = "przetwarzanie";
 const webhookLeaseMs = 120_000;
 
 type StoredStatus = BriefingStatus | typeof pendingWebhook;
+type WebhookRow = { id: string; created_at: string; status: StoredStatus };
 type WebhookClaim = { id: string; createdAt: string };
 type WebhookReservation =
   | { state: "handled"; createdAt: string }
@@ -27,6 +27,7 @@ type BriefingDatabase = {
           status: StoredStatus;
           trigger_type: BriefingTrigger;
           sources: unknown;
+          event_id: string | null;
         };
         Insert: {
           id?: number | string;
@@ -35,8 +36,9 @@ type BriefingDatabase = {
           status: StoredStatus;
           trigger_type: BriefingTrigger;
           sources: BriefingSources | WebhookEvent;
+          event_id?: string;
         };
-        Update: { created_at?: string; content?: string; status?: StoredStatus; sources?: WebhookEvent };
+        Update: { created_at?: string; content?: string; status?: StoredStatus; sources?: WebhookEvent; event_id?: string };
         Relationships: [];
       };
     };
@@ -46,12 +48,6 @@ type BriefingDatabase = {
 };
 
 type BriefingInsert = BriefingDatabase["public"]["Tables"]["briefings"]["Insert"];
-
-function webhookRowId(eventId: string) {
-  // Dalsza część zakresu bigint jest oddzielona od dodatniej sekwencji i ujemnych kluczy crona.
-  const hash = createHash("sha256").update(eventId).digest("hex").slice(0, 15);
-  return (-(BigInt(1) << BigInt(62)) - BigInt(`0x${hash}`)).toString();
-}
 
 const dayMs = 86_400_000;
 const warsawDate = new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeZone: briefingTimeZone });
@@ -83,7 +79,7 @@ export function briefingStore() {
   if (!url) throw new BriefingError("Brakuje zmiennej SUPABASE_URL lub NEXT_PUBLIC_SUPABASE_URL.", 503);
   if (!key) throw new BriefingError("Brakuje zmiennej SUPABASE_SECRET_KEY.", 503);
 
-  let db;
+  let db: SupabaseClient<BriefingDatabase>;
   try {
     db = createClient<BriefingDatabase>(url, key, {
       auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
@@ -93,35 +89,52 @@ export function briefingStore() {
     throw new BriefingError("Nie udało się skonfigurować Supabase dla briefingu. Sprawdź SUPABASE_URL lub NEXT_PUBLIC_SUPABASE_URL.", 503);
   }
 
+  async function findWebhook(eventId: string, signal: AbortSignal) {
+    const { data, error } = await db.from("briefings").select("id::text, created_at, status")
+      .eq("event_id", eventId).eq("trigger_type", "webhook").abortSignal(signal).maybeSingle();
+    if (error) throw new BriefingError("Nie udało się sprawdzić, czy zdarzenie już obsłużono.", 502);
+    return data;
+  }
+
+  async function useExistingWebhook(
+    current: WebhookRow, event: WebhookEvent, createdAt: string, signal: AbortSignal,
+  ): Promise<WebhookReservation> {
+    if (current.status !== pendingWebhook) return { state: "handled", createdAt: current.created_at };
+    if (Date.parse(createdAt) - Date.parse(current.created_at) < webhookLeaseMs) return { state: "busy" };
+
+    // Po przerwaniu procesu tylko jeden ponowiony webhook może przejąć wygasły wpis roboczy.
+    const { data: renewed, error } = await db.from("briefings")
+      .update({ event_id: event.event_id, created_at: createdAt, sources: event })
+      .eq("id", current.id).eq("trigger_type", "webhook").eq("status", pendingWebhook).eq("created_at", current.created_at)
+      .select("id::text").abortSignal(signal).maybeSingle();
+    if (error?.code === "23505") return { state: "busy" };
+    if (error) throw new BriefingError("Nie udało się wznowić obsługi zdarzenia.", 502);
+    return renewed ? { state: "claimed", claim: { id: renewed.id, createdAt } } : { state: "busy" };
+  }
+
   return {
     async reserveWebhook(event: WebhookEvent, createdAt: string, signal: AbortSignal): Promise<WebhookReservation> {
-      const match = { event_id: event.event_id };
-      const { data: previous, error: previousError } = await db.from("briefings").select("created_at")
-        .eq("trigger_type", "webhook").neq("status", pendingWebhook).contains("sources", match)
-        .order("created_at", { ascending: false }).limit(1).abortSignal(signal).maybeSingle();
-      if (previousError) throw new BriefingError("Nie udało się sprawdzić, czy zdarzenie już obsłużono.", 502);
-      if (previous) return { state: "handled", createdAt: previous.created_at };
+      const current = await findWebhook(event.event_id, signal);
+      if (current) return useExistingWebhook(current, event, createdAt, signal);
 
-      const id = webhookRowId(event.event_id);
-      const claim = { id, createdAt };
-      const { error } = await db.from("briefings").insert({
-        id, created_at: createdAt, content: "", status: pendingWebhook, trigger_type: "webhook", sources: event,
-      }).abortSignal(signal);
-      if (!error) return { state: "claimed", claim };
+      // Wcześniejsze wpisy mają event_id tylko w JSON, także jeśli analiza została przerwana.
+      const { data: legacy, error: legacyError } = await db.from("briefings").select("id::text, created_at, status")
+        .eq("trigger_type", "webhook").is("event_id", null).contains("sources", { event_id: event.event_id })
+        .order("created_at", { ascending: false }).abortSignal(signal);
+      if (legacyError) throw new BriefingError("Nie udało się sprawdzić starszych zdarzeń webhooka.", 502);
+      const previous = legacy.find(({ status }) => status !== pendingWebhook) ?? legacy[0];
+      if (previous) return useExistingWebhook(previous, event, createdAt, signal);
+
+      const { data: inserted, error } = await db.from("briefings").insert({
+        event_id: event.event_id, created_at: createdAt, content: "", status: pendingWebhook, trigger_type: "webhook", sources: event,
+      }).select("id::text").abortSignal(signal).single();
+      if (!error) return { state: "claimed", claim: { id: inserted.id, createdAt } };
       if (error.code !== "23505") throw new BriefingError("Nie udało się zarezerwować obsługi zdarzenia.", 502);
 
-      const { data: current, error: currentError } = await db.from("briefings").select("created_at, status")
-        .eq("id", id).eq("trigger_type", "webhook").contains("sources", match).abortSignal(signal).maybeSingle();
-      if (currentError || !current) throw new BriefingError("Zdarzenia nie udało się zarezerwować. Ponów próbę później.", 503);
-      if (current.status !== pendingWebhook) return { state: "handled", createdAt: current.created_at };
-      if (Date.parse(createdAt) - Date.parse(current.created_at) < webhookLeaseMs) return { state: "busy" };
-
-      // Po przerwaniu procesu tylko jeden ponowiony webhook może przejąć wygasły wpis roboczy.
-      const { data: renewed, error: renewError } = await db.from("briefings").update({ created_at: createdAt, sources: event })
-        .eq("id", id).eq("trigger_type", "webhook").eq("status", pendingWebhook).eq("created_at", current.created_at)
-        .select("id::text").abortSignal(signal).maybeSingle();
-      if (renewError) throw new BriefingError("Nie udało się wznowić obsługi zdarzenia.", 502);
-      return renewed ? { state: "claimed", claim } : { state: "busy" };
+      // Unikalny indeks rozstrzyga wyścig na event_id przed uruchomieniem modelu.
+      const winner = await findWebhook(event.event_id, signal);
+      if (!winner) throw new BriefingError("Zdarzenia nie udało się zarezerwować. Ponów próbę później.", 503);
+      return useExistingWebhook(winner, event, createdAt, signal);
     },
     async completeWebhook(claim: WebhookClaim, content: string, signal: AbortSignal) {
       const { data, error } = await db.from("briefings").update({ content, status: "ok" })

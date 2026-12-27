@@ -11,10 +11,21 @@ const event = {
   },
 };
 
+const complaint = {
+  event_id: "evt-reklamacja-101",
+  type: "nowa_reklamacja",
+  data: {
+    numer_zamowienia: "LABA-1234",
+    opis: "W przesyłce brakowało jednego produktu z zamówienia.",
+    oczekiwane_rozwiazanie: "Dosłanie brakującego produktu.",
+  },
+};
+
 async function main() {
   const badSecret = process.argv[2] === "--bad-secret";
   const badData = process.argv[2] === "--bad-data";
   const expectedStatus = badSecret ? 401 : badData ? 400 : null;
+  const testEvent = process.argv[2] === "--complaint" ? complaint : event;
 
   if (!badSecret) {
     try {
@@ -38,7 +49,7 @@ async function main() {
     response = await fetch("http://localhost:3000/api/webhook", {
       method: "POST",
       headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
-      body: JSON.stringify(badData ? { event_id: event.event_id, data: event.data } : event),
+      body: JSON.stringify(badData ? { event_id: testEvent.event_id, data: testEvent.data } : testEvent),
       redirect: "error",
       signal: AbortSignal.timeout(65_000),
     });

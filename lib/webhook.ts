@@ -9,3 +9,11 @@ export const webhookEvent = z.object({
 }).catchall(z.json());
 
 export type WebhookEvent = z.infer<typeof webhookEvent>;
+
+export const complaintEventType = "nowa_reklamacja";
+
+export const complaintData = z.object({
+  numer_zamowienia: eventText,
+  opis: eventText,
+  oczekiwane_rozwiazanie: eventText,
+});
