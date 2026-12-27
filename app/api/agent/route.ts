@@ -3,7 +3,7 @@ import { reserveUsage, usageFailureResponse, usageMeter, type UsageTicket } from
 import { getChatModelId } from "../../../lib/model.ts";
 import { requestUser } from "../../../lib/server/auth.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
-import { chatResponse } from "../../../lib/server/agent-chat.ts";
+import { auditRateLimitedChat, chatResponse } from "../../../lib/server/agent-chat.ts";
 import { analysisResponse } from "../../../lib/server/agent-analyze.ts";
 import { googleWriteResponse } from "../../../lib/server/google-sheets.ts";
 import { chatIdPattern, conversationNotFound } from "../../../lib/chat.ts";
@@ -39,7 +39,10 @@ export async function POST(request: Request) {
   if (mode !== "sheet-write") {
     const endpoint = mode === "chat" ? "chat" : mode === "analyze" ? "analysis" : "agent";
     const reservation = await reserveUsage(session, endpoint, getChatModelId());
-    if ("status" in reservation) return usageFailureResponse(reservation);
+    if ("status" in reservation) {
+      if (reservation.status === 429 && mode === "chat") await auditRateLimitedChat(body, session);
+      return usageFailureResponse(reservation);
+    }
     ticket = reservation;
   }
   if (malformedJson) {

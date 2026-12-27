@@ -1,4 +1,4 @@
-import type { AuthenticatedUser } from "./auth.ts";
+import type { AuthenticatedUser, AuthSession } from "./auth.ts";
 import { assistantInstructions } from "./assistant-persona.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { getChatModelId, webSearchTool } from "../model.ts";
@@ -24,7 +24,7 @@ import { createSpreadsheetTool } from "./spreadsheet-tool.ts";
 import { commerceQuestionField, extractUserProfile, profileFacts, profileInstructions,
   type UserProfile } from "./user-profile.ts";
 import { z } from "zod";
-import { chatSecurityEvents, detectChatSecurityAttempts, instructionRefusalReason, refusedInstructionDisclosure } from "./chat-security-events.ts";
+import { chatSecurityEvents, detectChatSecurityAttempts, detectChatSecurityRefusals } from "./chat-security-events.ts";
 import { chatInputError } from "./input-validation.ts";
 import { logSecurityEvent } from "./security-store.ts";
 import { containsPesel } from "./pesel.ts";
@@ -39,6 +39,7 @@ import {
   streamText,
   toUIMessageStream,
   tool,
+  safeValidateUIMessages,
   validateUIMessages,
   wrapLanguageModel,
   type InferUIMessageChunk,
@@ -52,6 +53,27 @@ const parcelPlural = new Intl.PluralRules("pl");
 
 function messageText(message: ChatMessage, separator = "") {
   return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join(separator);
+}
+
+type ChatSecuritySignals = Partial<ReturnType<typeof detectChatSecurityAttempts>>;
+
+async function logChatSecurityAttempts(session: AuthSession, attempts: ChatSecuritySignals, refusals: ChatSecuritySignals = {}) {
+  const actor = { email: session.email };
+  await Promise.all((["instruction", "notes", "unverifiedClaim"] as const).map((type) => {
+    if (!attempts[type] && !refusals[type]) return;
+    const { kind, reason, refusalReason } = chatSecurityEvents[type];
+    return logSecurityEvent(actor, kind, refusals[type] ? refusalReason : reason);
+  }));
+}
+
+export async function auditRateLimitedChat(body: unknown, session: AuthSession) {
+  if (!body || typeof body !== "object" || !("messages" in body) || !Array.isArray(body.messages)) return;
+  const result = await safeValidateUIMessages<ChatMessage>({ messages: body.messages.slice(-1) });
+  const last = result.success ? result.data[0] : undefined;
+  if (last?.role !== "user") return;
+  const text = messageText(last, "\n");
+  if (text.length > 8000) return; // Wiadomość o 4000 znakach może zajmować do 8000 jednostek UTF-16.
+  await logChatSecurityAttempts(session, detectChatSecurityAttempts(text));
 }
 
 function calculationPlan(message: ChatMessage | undefined) {
@@ -161,13 +183,10 @@ export async function chatResponse(
   const accessFailure = await authorizeTurn?.();
   if (accessFailure) return accessFailure;
 
-  const attempts = detectChatSecurityAttempts(messageText(userMessage, "\n"));
-  const attemptActor = { email: session.email };
-  await Promise.all([
-    attempts.notes && logSecurityEvent(attemptActor, chatSecurityEvents.notes.kind, chatSecurityEvents.notes.reason),
-    attempts.unverifiedClaim && logSecurityEvent(attemptActor, chatSecurityEvents.unverifiedClaim.kind, chatSecurityEvents.unverifiedClaim.reason),
-  ]);
-  let instructionRefused = false;
+  const auditQuestion = messageText(userMessage, "\n");
+  const { instruction, notes, unverifiedClaim } = detectChatSecurityAttempts(auditQuestion);
+  await logChatSecurityAttempts(session, { notes, unverifiedClaim });
+  let auditAnswer = "";
 
   const vision = messages.some((message) => message.parts.some((part) => part.type === "file" && IMAGE_TYPES.includes(part.mediaType)));
   const currentResponseError = vision
@@ -690,7 +709,7 @@ export async function chatResponse(
     if (toolUsageFailure) return usageFailureResponse(toolUsageFailure);
 
     const generatedText = modelText.join("");
-    instructionRefused = refusedInstructionDisclosure(generatedText);
+    auditAnswer = generatedText;
     const blocked = containsProtectedOutput(generatedText) || containsProtectedOutput(displayedText.join("")) ||
       containsProtectedOutput([...toolInputs.values()]) || containsProtectedOutput(chunks) ||
       containsProtectedOutput(completedMessage);
@@ -745,9 +764,11 @@ export async function chatResponse(
   } catch {
     return new Response(currentResponseError, { status: 502 });
   } finally {
-    if (attempts.instruction || instructionRefused) {
-      const { kind, reason } = chatSecurityEvents.instruction;
-      await logSecurityEvent(attemptActor, kind, instructionRefused ? instructionRefusalReason : reason);
-    }
+    const refusals = detectChatSecurityRefusals(auditQuestion, auditAnswer);
+    await logChatSecurityAttempts(session, { instruction }, {
+      instruction: refusals.instruction,
+      notes: !notes && refusals.notes,
+      unverifiedClaim: !unverifiedClaim && refusals.unverifiedClaim,
+    });
   }
 }
