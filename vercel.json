@@ -3,7 +3,7 @@
   "framework": "nextjs",
   "installCommand": "npm ci",
   "buildCommand": "npm run build",
-  "crons": [{ "path": "/api/cron/morning", "schedule": "0 5 * * *" }],
+  "crons": [{ "path": "/api/cron/morning", "schedule": "0 7 * * 0-6" }],
   "functions": {
     "app/api/agent/route.ts": { "supportsCancellation": true }
   }
