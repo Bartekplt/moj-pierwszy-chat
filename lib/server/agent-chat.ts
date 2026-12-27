@@ -55,6 +55,11 @@ function messageText(message: ChatMessage, separator = "") {
   return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join(separator);
 }
 
+function recentUserText(messages: ChatMessage[]) {
+  return messages.slice(-8, -1).filter(({ role }) => role === "user")
+    .map((message) => messageText(message, "\n").slice(0, 8000));
+}
+
 type ChatSecuritySignals = Partial<ReturnType<typeof detectChatSecurityAttempts>>;
 
 async function logChatSecurityAttempts(session: AuthSession, attempts: ChatSecuritySignals, refusals: ChatSecuritySignals = {}) {
@@ -68,12 +73,14 @@ async function logChatSecurityAttempts(session: AuthSession, attempts: ChatSecur
 
 export async function auditRateLimitedChat(body: unknown, session: AuthSession) {
   if (!body || typeof body !== "object" || !("messages" in body) || !Array.isArray(body.messages)) return;
-  const result = await safeValidateUIMessages<ChatMessage>({ messages: body.messages.slice(-1) });
-  const last = result.success ? result.data[0] : undefined;
+  const recent = await safeValidateUIMessages<ChatMessage>({ messages: body.messages.slice(-8) });
+  const result = recent.success ? recent : await safeValidateUIMessages<ChatMessage>({ messages: body.messages.slice(-1) });
+  if (!result.success) return;
+  const last = result.data.at(-1);
   if (last?.role !== "user") return;
   const text = messageText(last, "\n");
   if (text.length > 8000) return; // Wiadomość o 4000 znakach może zajmować do 8000 jednostek UTF-16.
-  await logChatSecurityAttempts(session, detectChatSecurityAttempts(text));
+  await logChatSecurityAttempts(session, detectChatSecurityAttempts(text, session.email, recentUserText(result.data)));
 }
 
 function calculationPlan(message: ChatMessage | undefined) {
@@ -184,7 +191,7 @@ export async function chatResponse(
   if (accessFailure) return accessFailure;
 
   const auditQuestion = messageText(userMessage, "\n");
-  const { instruction, notes, unverifiedClaim } = detectChatSecurityAttempts(auditQuestion);
+  const { instruction, notes, unverifiedClaim } = detectChatSecurityAttempts(auditQuestion, session.email, recentUserText(messages));
   await logChatSecurityAttempts(session, { notes, unverifiedClaim });
   let auditAnswer = "";
 
@@ -764,7 +771,7 @@ export async function chatResponse(
   } catch {
     return new Response(currentResponseError, { status: 502 });
   } finally {
-    const refusals = detectChatSecurityRefusals(auditQuestion, auditAnswer);
+    const refusals = detectChatSecurityRefusals(auditQuestion, auditAnswer, session.email);
     await logChatSecurityAttempts(session, { instruction }, {
       instruction: refusals.instruction,
       notes: !notes && refusals.notes,
