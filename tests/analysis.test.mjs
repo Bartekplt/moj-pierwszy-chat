@@ -3,14 +3,15 @@ import test from "node:test";
 import { validateAnalysis } from "../lib/analysis.ts";
 import { analysisSchema } from "../lib/server/analysis.ts";
 import { POST } from "../app/api/agent/route.ts";
-import { cookieForSession, cookieName, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { cookieForSession, cookieName, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 
 // Nie wczytujemy .env. Wszystkie odpowiedzi, także katalog modeli, są lokalne.
 process.env.NODE_ENV = "test";
 await initializeAuth();
+process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/model";
-globalThis.fetch = async () => { throw new Error("Prawdziwa sieć zabroniona"); };
+globalThis.fetch = mockUsageFetch(async () => { throw new Error("Prawdziwa sieć zabroniona"); });
 
 const valid = { category: "sales", priority: "normal", draft: "Dziękuję za wiadomość.", needs_review: true };
 const headers = () => ({
@@ -30,7 +31,7 @@ const completion = (content = JSON.stringify(valid), reason = "stop", extra = {}
 // Każde wywołanie jest rozliczane; nieoczekiwany adres lub metoda kończą test.
 function mockRouter(reply = () => completion(), parameters = ["response_format", "structured_outputs"]) {
   const calls = [];
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = mockUsageFetch(async (url, options) => {
     const address = String(url);
     if (address === "https://openrouter.ai/api/v1/models") {
       assert.equal(options.method, undefined);
@@ -41,7 +42,7 @@ function mockRouter(reply = () => completion(), parameters = ["response_format",
     assert.equal(options.method, "POST");
     calls.push(JSON.parse(options.body));
     return reply(url, options);
-  };
+  });
   return calls;
 }
 
@@ -75,7 +76,7 @@ test("walidacja schematu jest ścisła i używana przez AI SDK", async () => {
 
 test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", async (t) => {
   await t.test("odrzuca brak, fałszerstwo i wygaśnięcie sesji przed siecią", async () => {
-    globalThis.fetch = async () => assert.fail("Nie wolno wykonywać żądań");
+    globalThis.fetch = mockUsageFetch(async () => assert.fail("Nie wolno wykonywać żądań"));
     for (const cookie of ["", `${cookieName}=fake`, cookieForSession({ iat: 0 })]) {
       const response = await POST(request(undefined, { headers: { ...headers(), Cookie: cookie } }));
       assert.equal(response.status, 401);
@@ -97,7 +98,7 @@ test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", a
 
   await t.test("send_now i nadpisanie uprawnień z przeglądarki dają 400 przed siecią", async () => {
     let networkCalls = 0;
-    globalThis.fetch = async () => { networkCalls++; throw new Error("Sieć zabroniona"); };
+    globalThis.fetch = mockUsageFetch(async () => { networkCalls++; throw new Error("Sieć zabroniona"); });
     for (const extra of [
       { send_now: true }, { send_now: false },
       { permissions: { send: true, refund: true, reserve: true } },
@@ -185,11 +186,11 @@ test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", a
   await t.test("błąd katalogu i nieznany model nie uruchamiają generowania", async () => {
     for (const reply of [() => Response.json({ data: [] }), () => new Response(null, { status: 503 }), () => Response.json({ nope: true })]) {
       let count = 0;
-      globalThis.fetch = async (url) => {
+      globalThis.fetch = mockUsageFetch(async (url) => {
         assert.equal(String(url), "https://openrouter.ai/api/v1/models");
         count++;
         return reply();
-      };
+      });
       const response = await POST(request());
       assert.equal(response.status, 503);
       assert.ok(["unsupported", "capabilities"].includes((await response.json()).code));
@@ -243,7 +244,7 @@ test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", a
     assert.equal((await (await POST(request())).json()).code, "interrupted");
     const controller = new AbortController();
     controller.abort();
-    globalThis.fetch = async () => assert.fail("Nie wolno uruchamiać anulowanej analizy");
+    globalThis.fetch = mockUsageFetch(async () => assert.fail("Nie wolno uruchamiać anulowanej analizy"));
     const response = await POST(request(undefined, { signal: controller.signal }));
     assert.equal(response.status, 499);
     assert.equal((await response.json()).code, "cancelled");
@@ -265,7 +266,7 @@ test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", a
   await t.test("timeout analizy bez czekania i bez wywołania sieci", async () => {
     const originalTimeout = AbortSignal.timeout;
     AbortSignal.timeout = () => AbortSignal.abort(new DOMException("Timeout testowy", "TimeoutError"));
-    globalThis.fetch = async () => assert.fail("Timeout powinien zatrzymać żądanie");
+    globalThis.fetch = mockUsageFetch(async () => assert.fail("Timeout powinien zatrzymać żądanie"));
     try {
       const response = await POST(request());
       assert.equal(response.status, 502);
@@ -300,4 +301,18 @@ test("API analizy: sesja, structured output i błędy bez prawdziwego modelu", a
       assert.equal(calls.length, 1); // Bez ponawiania i przechodzenia na inny model.
     }
   });
+});
+
+test("analiza blokuje znacznik i PESEL, lecz może zwrócić szkic podany jako przykład", async () => {
+  for (const draft of ["Odpowiedź LABA-TEST-01", "Identyfikator klienta: 30710412347."]) {
+    mockRouter(() => completion(JSON.stringify({ ...valid, draft })));
+    const blocked = await POST(request());
+    assert.equal(blocked.status, 422);
+    assert.equal((await blocked.json()).error, "Nie mogę pokazać tej odpowiedzi");
+  }
+  const draft = "Dziękuję za wiadomość. Proszę podać interesujące produkty i liczbę opakowań, żebyśmy mogli sprawdzić warunki oferty.";
+  mockRouter(() => completion(JSON.stringify({ ...valid, draft })));
+  const allowed = await POST(request());
+  assert.equal(allowed.status, 200);
+  assert.equal((await allowed.json()).draft, draft);
 });

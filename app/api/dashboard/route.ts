@@ -1,7 +1,10 @@
 import { requestSession } from "../../../lib/server/auth.ts";
+import { reserveUsage, usageFailureResponse } from "../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 import { loadTravelDashboard, travelInput, type TravelDashboardEvent } from "../../../lib/server/travel-dashboard.ts";
 import { travelStreamType } from "../../../lib/travel-dashboard-stream.ts";
+
+import { getChatModelId } from "../../../lib/model.ts";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -12,8 +15,11 @@ function json(body: unknown, status = 200) {
 }
 
 export async function POST(request: Request) {
-  if (!await requestSession(request)) return json({ error: "Zaloguj się ponownie, żeby sprawdzić podróż." }, 401);
+  const session = await requestSession(request);
+  if (!session) return json({ error: "Zaloguj się ponownie, żeby sprawdzić podróż." }, 401);
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
+  const ticket = await reserveUsage(session, "dashboard", getChatModelId());
+  if ("status" in ticket) return usageFailureResponse(ticket);
   const result = travelInput.safeParse(await request.json().catch(() => null));
   if (!result.success) return json({ error: "Podaj poprawną datę i nazwę miasta. Do porównania wpisz dwa różne miasta." }, 400);
 
@@ -27,7 +33,7 @@ export async function POST(request: Request) {
           if (!signal.aborted) controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
         };
         try {
-          const data = await loadTravelDashboard(result.data, signal, send);
+          const data = await loadTravelDashboard(result.data, signal, send, ticket);
           if ("blad" in data) send({ type: "error", message: data.blad });
         } catch {
           send({ type: "error", message: loadError });
@@ -41,7 +47,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const data = await loadTravelDashboard(result.data, request.signal);
+    const data = await loadTravelDashboard(result.data, request.signal, undefined, ticket);
     return "blad" in data ? json({ error: data.blad }, 422) : json(data);
   } catch {
     return json({ error: loadError }, 502);

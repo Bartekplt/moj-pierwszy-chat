@@ -1,3 +1,4 @@
+import { UsageDenied, type UsageMeter } from "./rate-limit.ts";
 import { generateText, Output, type LanguageModel } from "ai";
 import { z } from "zod";
 import { triageCategories, triagePriorities, type TriagedEmail } from "../email-triage.ts";
@@ -91,26 +92,31 @@ function draftFromKnowledge(
 }
 
 export async function triageEmail(
-  message: string, model: LanguageModel, search: ReturnType<typeof createKnowledgeSearch>, signal: AbortSignal,
+  message: string, model: LanguageModel, search: ReturnType<typeof createKnowledgeSearch>, signal: AbortSignal, meter: UsageMeter, modelId: string,
 ): Promise<TriagedEmail> {
   const query = message.split(/\r?\n/u)
     .filter((line) => !/^(?:od|from|do|to|cc|dw|bcc|udw|data|date):/iu.test(line.trim()))
     .join("\n").trim().slice(0, 2000);
   const searchSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const found = query ? await search(query, [message], searchSignal).catch(() => undefined) : undefined;
+  const found = query ? await search(query, [message], searchSignal).catch((error: unknown) => {
+    if (error instanceof UsageDenied) throw error;
+    return undefined;
+  }) : undefined;
   signal.throwIfAborted();
   const fragments = found?.fragments ?? [];
+  const ticket = await meter("email-triage", modelId);
   const result = await generateText({
     model,
     instructions,
     prompt: JSON.stringify({
       email: message,
-      fragments: fragments.map(({ reference, content, title, company }) => ({ reference, content, title, company })),
+      fragments: fragments.map(({ reference, content, title, company }) => ({ reference, treśćDokumentu: content, title, company })),
     }),
     output: Output.object({ name: "email_triage", schema: resultSchema }),
     abortSignal: signal,
     timeout: 45_000,
     maxRetries: 0,
+    onEnd: ({ usage, response }) => ticket?.record(usage, response.modelId),
   });
 
   if (result.finishReason !== "stop") throw new Error("Niepełny wynik modelu.");

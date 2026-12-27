@@ -5,6 +5,8 @@ import { createNotesTool } from "../lib/server/notes-tool.ts";
 import { pogoda, swieta, waluty, wikipedia } from "../lib/server/public-data-tools.ts";
 import { oswiadczeniaZdrowotneUE } from "../lib/server/health-claims-tool.ts";
 import { randomUUID } from "node:crypto";
+import { requestUser } from "../lib/server/auth.ts";
+import { authKey, authUrl, cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
 
 const execute = (tool, input) => tool.execute(tool.inputSchema.parse(input), { toolCallId: "test", messages: [] });
 
@@ -32,17 +34,41 @@ test("lokalne narzędzia walidują argumenty i zwracają po polsku błędy oblic
   assert.match((await execute(czas, { strefa: "Planeta/Mars" })).blad, /Nieznana strefa/);
 });
 
-test("notatki są widoczne w kolejnych żądaniach jednej sesji i odizolowane od pozostałych", async () => {
-  const userId = randomUUID();
-  const token = { userId, sessionId: randomUUID() };
-  const notesTool = createNotesTool;
-  assert.equal(notesTool(token).inputSchema.safeParse({ operacja: "zapisz" }).success, false);
-  assert.equal(notesTool(token).inputSchema.safeParse({ operacja: "pokaz", tresc: "nadmiar" }).success, false);
-  assert.equal((await execute(notesTool(token), { operacja: "zapisz", tresc: "  Sprawdzić stan.  " })).zapisano, true);
-  const result = await execute(notesTool(token), { operacja: "pokaz" });
-  assert.equal(result.notatki[0].tresc, "Sprawdzić stan.");
-  assert.deepEqual((await execute(notesTool({ userId, sessionId: randomUUID() }), { operacja: "pokaz" })).notatki, []);
-  assert.match((await execute(notesTool(), { operacja: "pokaz" })).blad, /Sesja wygasła/);
+test("notatki są zapisywane z sesją konta i dostępne po ponownym zalogowaniu", async (t) => {
+  await initializeAuth();
+  const notes = [];
+  const createdAt = "2026-11-21T12:00:00+00:00";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const address = new URL(url);
+    assert.equal(address.origin, authUrl);
+    assert.equal(address.pathname, "/rest/v1/notes");
+    const headers = new Headers(options.headers);
+    assert.equal(headers.get("apikey"), authKey);
+    const token = headers.get("authorization").match(/^Bearer (.+)$/)[1];
+    const { sub, role } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+    assert.equal(role, "authenticated");
+    if (options.method === "POST") {
+      const row = JSON.parse(options.body);
+      assert.deepEqual(row, { content: "Sprawdzić stan." });
+      notes.push({ ...row, user_id: sub, created_at: createdAt });
+      return new Response(null, { status: 201 });
+    }
+    assert.equal(address.searchParams.get("user_id"), "eq." + sub);
+    assert.equal(address.searchParams.get("order"), "created_at.desc,id.desc");
+    assert.equal(address.searchParams.get("limit"), "20");
+    return Response.json(notes.filter((row) => row.user_id === sub));
+  });
+  const forSession = async (options) => createNotesTool(await requestUser(new Request(authUrl, {
+    headers: { Cookie: cookieForSession(options) },
+  })));
+  const tool = await forSession();
+  assert.equal(tool.inputSchema.safeParse({ operacja: "zapisz" }).success, false);
+  assert.equal(tool.inputSchema.safeParse({ operacja: "pokaz", tresc: "nadmiar" }).success, false);
+  assert.equal(tool.inputSchema.safeParse({ operacja: "pokaz", user_id: randomUUID() }).success, false);
+  assert.equal((await execute(tool, { operacja: "zapisz", tresc: "  Sprawdzić stan.  " })).zapisano, true);
+  assert.deepEqual((await execute(await forSession(), { operacja: "pokaz" })).notatki,
+    [{ tresc: "Sprawdzić stan.", zapisano: createdAt }]);
+  assert.deepEqual((await execute(await forSession({ userId: randomUUID() }), { operacja: "pokaz" })).notatki, []);
 });
 
 test("Open-Meteo odróżnia brak miasta, niedostępny dzień i błąd dostawcy", async (t) => {

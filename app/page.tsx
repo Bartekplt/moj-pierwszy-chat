@@ -1,3 +1,4 @@
+import { canManageKnowledge } from "../lib/server/admin.ts";
 import { randomUUID } from "node:crypto";
 import { notFound } from "next/navigation";
 import { chatIdPattern } from "../lib/chat";
@@ -27,5 +28,5 @@ export default async function Home({ searchParams }: PageProps<"/">) {
   const id = conversation?.id ?? requestedId ?? randomUUID();
   return <Chat key={`${session.userId}:${id}`} initialConversationId={id} initialMessages={conversation?.messages ?? []}
     initialConversationExists={Boolean(conversation)} historyUnavailable={conversation === undefined}
-    initialConversationTitle={conversation?.title} initialProfileName={profile?.name ?? null} needsOnboarding={needsOnboarding} accountEmail={session.email} googleProfile={googleProfile} />;
+    initialConversationTitle={conversation?.title} initialProfileName={profile?.name ?? null} needsOnboarding={needsOnboarding} accountEmail={session.email} canManageKnowledge={canManageKnowledge(session)} googleProfile={googleProfile} />;
 }

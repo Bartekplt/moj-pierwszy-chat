@@ -1,4 +1,5 @@
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import type { UsageTicket } from "./rate-limit.ts";
 import { generateText } from "ai";
 import { abortable } from "./chat-task.ts";
 import type { TravelCards } from "./travel-dashboard.ts";
@@ -17,7 +18,7 @@ function nationalWarning({ msz }: TravelCards) {
   return levels.toSorted((a, b) => b.number - a.number)[0] ?? null;
 }
 
-export async function recommendTravelCity(cities: [City, City], date: string, signal: AbortSignal): Promise<TravelRecommendation> {
+export async function recommendTravelCity(cities: [City, City], date: string, signal: AbortSignal, ticket?: UsageTicket): Promise<TravelRecommendation> {
   const [first, second] = cities;
   const [firstWarning, secondWarning] = cities.map(({ cards }) => nationalWarning(cards));
   const firstSevere = (firstWarning?.number ?? 0) >= 3;
@@ -73,6 +74,7 @@ export async function recommendTravelCity(cities: [City, City], date: string, si
           "Zwróć wyłącznie numer jednego lub dwóch faktów przemawiających za tym samym miastem, np. 1,4.",
         prompt: JSON.stringify(eligible.map(({ cityIndex, text }, index) => ({ id: index + 1, przemawiaZa: cities[cityIndex].destination.city, fakt: text }))),
         maxOutputTokens: 512, maxRetries: 0, abortSignal: agentSignal,
+        onEnd: ({ usage, response }) => ticket?.record(usage, response.modelId),
       }));
       if (finishReason === "stop" && /^\d+(?:\s*,\s*\d+)?$/.test(text.trim())) {
         const selected = [...new Set(text.trim().split(",").map(Number))].map((id) => eligible[id - 1]);

@@ -6,9 +6,10 @@ import { requestUser } from "../lib/server/auth.ts";
 import { inventoryMissionId, missions } from "../lib/missions.ts";
 import { DELETE as deleteMissionRun } from "../app/api/misje/[id]/route.ts";
 import { POST as runMission } from "../app/api/misje/route.ts";
-import { authUrl, cookieForSession, defaultUserId, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { authUrl, cookieForSession, defaultUserId, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 
 await initializeAuth();
+process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
 
 const origin = "http://localhost";
 
@@ -65,7 +66,7 @@ test("Raport sprawdza numery źródeł i oddziela fakty od wniosków oraz luk w 
   let noSources = false;
   let invalidReport = false;
   let invalidCitation = false;
-  t.mock.method(globalThis, "fetch", async (input, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (input, options) => {
     assert.equal(new URL(input).pathname, "/api/v1/chat/completions");
     const payload = JSON.parse(options.body);
     calls.push(payload);
@@ -83,7 +84,7 @@ test("Raport sprawdza numery źródeł i oddziela fakty od wniosków oraz luk w 
       : { ...sections };
     if (invalidCitation) output.facts = [{ ...sections.facts[0], source: 3 }, ...sections.facts.slice(1)];
     return completion(JSON.stringify(output), [citation("https://wymyslony.example/", "Link dopisany w raporcie")]);
-  });
+  }));
 
   assert.equal((await runMission(request({ topic: "a".repeat(201) }))).status, 400);
   assert.equal((await runMission(request({ topic: " " }))).status, 400);
@@ -166,7 +167,7 @@ test("Porównanie wyszukuje każdą firmę osobno i tworzy wiersze z zatwierdzon
     setTimeout(() => deadline.abort(new DOMException("Testowy limit wyszukiwania", "TimeoutError")), 40);
     return deadline.signal;
   });
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     assert.equal(new URL(url).pathname, "/api/v1/chat/completions");
     const payload = JSON.parse(options.body);
     const prompt = JSON.parse(payload.messages.at(-1).content);
@@ -210,7 +211,7 @@ test("Porównanie wyszukuje każdą firmę osobno i tworzy wiersze z zatwierdzon
       recommendedCompany: prompt.audience === chatAudience ? "company2" : "company1",
       decidingCriterion: "criterion2",
     }), [citation("https://wymyslony.example/", "Link dopisany w opracowaniu")]);
-  });
+  }));
 
   for (const invalid of ["cena", "cena,,wsparcie", "a,b,c,d,e,f"]) {
     const response = await submit({ ...input, criteria: invalid });
@@ -324,7 +325,7 @@ test("Uzupełnienie zapasów zapisuje wyniki i wczytuje pięć najnowszych wykon
   const inserts = [];
   let reads = 0;
   let failInsert = false;
-  const outbound = t.mock.method(globalThis, "fetch", async (input, options) => {
+  const outbound = t.mock.method(globalThis, "fetch", mockUsageFetch(async (input, options) => {
     const url = new URL(input);
     assert.equal(url.origin, authUrl);
     assert.equal(url.pathname, "/rest/v1/mission_runs");
@@ -356,7 +357,7 @@ test("Uzupełnienie zapasów zapisuje wyniki i wczytuje pięć najnowszych wykon
       ...inserts.toReversed().map(({ id, created_at, input, result }) => ({ id, created_at, input, result })),
       { id: "99", created_at: "2026-12-26T14:00:00.000Z", input: null, result: "Starszy zapis tekstowy" },
     ]);
-  });
+  }));
 
   const invalidCases = [
     ["  ", /Wklej datę sprawdzenia i co najmniej jeden wiersz/u],
@@ -425,7 +426,7 @@ test("Uzupełnienie zapasów zapisuje wyniki i wczytuje pięć najnowszych wykon
   assert.equal(history[2].input, null);
   assert.equal(history[2].result, "Starszy zapis tekstowy");
   assert.equal(reads, 1);
-  assert.equal(outbound.mock.callCount(), 3);
+  assert.equal(outbound.mock.calls.filter(({ arguments: [url] }) => String(url).includes("/rest/v1/mission_runs")).length, 3);
 
   failInsert = true;
   const rejected = await post(inventory);

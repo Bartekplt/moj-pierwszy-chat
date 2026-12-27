@@ -4,13 +4,14 @@ import test from "node:test";
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { POST as chat } from "../app/api/agent/route.ts";
-import { cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { cookieForSession, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 import { MAX_IMAGE_BYTES } from "../lib/images.ts";
 import { stubChatPersistence } from "./stub-chat-persistence.mjs";
 
 // Wyłącznie dane testowe, bez .env i bez prawdziwych wywołań OpenRouter.
 process.env.NODE_ENV = "test";
 await initializeAuth();
+process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/requested-model";
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
@@ -30,7 +31,7 @@ const sse = (model) => ["Opis zdjęcia.", ""].map((text, i) => `data: ${JSON.str
 test("vision: pliki, historia i identyfikator modelu", async (t) => {
   stubChatPersistence(t);
   await t.test("nieprawidłowe typy, zdalne URL, podróbki i ponad 4 MB nie trafiają do modelu", async () => {
-    globalThis.fetch = async () => assert.fail("Nieprawidłowy plik nie może uruchomić sieci");
+    globalThis.fetch = mockUsageFetch(async () => assert.fail("Nieprawidłowy plik nie może uruchomić sieci"));
     const large = Buffer.alloc(MAX_IMAGE_BYTES + 1);
     Buffer.from(png, "base64").copy(large);
     for (const file of [
@@ -45,10 +46,10 @@ test("vision: pliki, historia i identyfikator modelu", async (t) => {
   });
   await t.test("file z useChat dociera do modelu, pozostaje w historii i wraca model użyty przez API", async () => {
     const calls = [];
-    globalThis.fetch = async (_url, options) => {
+    globalThis.fetch = mockUsageFetch(async (_url, options) => {
       calls.push(JSON.parse(options.body));
       return new Response(sse("test/actual-vision-model"), { headers: { "Content-Type": "text/event-stream" } });
-    };
+    });
     const client = new Chat({ generateId: randomUUID, transport: new DefaultChatTransport({ body: chatBody,
       fetch: async (_url, options) => chat(new Request("http://localhost/api/agent", { ...options, headers: headers() })),
     }) });
@@ -64,11 +65,11 @@ test("vision: pliki, historia i identyfikator modelu", async (t) => {
     assert.ok(JSON.stringify(calls[1].messages).includes(photo.url));
   });
   await t.test("brak identyfikatora modelu i błąd vision są obsłużone bez zgadywania", async () => {
-    globalThis.fetch = async () => new Response(sse(), { headers: { "Content-Type": "text/event-stream" } });
+    globalThis.fetch = mockUsageFetch(async () => new Response(sse(), { headers: { "Content-Type": "text/event-stream" } }));
     const stream = await (await chat(visionRequest([photo]))).text();
     assert.match(stream, /"modelId":null/);
     assert.ok(!stream.includes('"modelId":"test/requested-model"'));
-    globalThis.fetch = async () => Response.json({ error: { message: "SECRET-VISION-ERROR" } }, { status: 400 });
+    globalThis.fetch = mockUsageFetch(async () => Response.json({ error: { message: "SECRET-VISION-ERROR" } }, { status: 400 }));
     const error = await (await chat(visionRequest([textPart, photo]))).text();
     assert.match(error, /Nie udało się przeanalizować zdjęcia/);
     assert.ok(!error.includes("SECRET-VISION-ERROR"));

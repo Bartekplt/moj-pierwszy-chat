@@ -47,3 +47,29 @@ export async function initializeAuth() {
     globalThis.fetch = previous;
   }
 }
+
+export function mockUsageFetch(fetch, usage = () => Response.json(0), audit = () => {}) {
+  let id = 0;
+  return async (url, options) => {
+    const address = new URL(url);
+    if (address.origin === authUrl && address.pathname === "/rest/v1/rpc/reserve_metered_api_usage") {
+      const headers = new Headers(options.headers);
+      assert.equal(headers.get("apikey"), "test-only-supabase-secret");
+      const response = await usage(JSON.parse(options.body), options);
+      if (!response.ok) return response;
+      const body = await response.json();
+      if (body === 0) return Response.json({ id: String(++id) });
+      if (typeof body === "number") return Response.json({
+        kind: "limit godzinowy", retryAfter: body, resetAt: new Date(Date.now() + body * 1000).toISOString(),
+      });
+      return Response.json(body);
+    }
+    if (address.origin === authUrl && ["/rest/v1/api_usage", "/rest/v1/security_events"].includes(address.pathname)) {
+      const headers = new Headers(options.headers);
+      assert.equal(headers.get("apikey"), "test-only-supabase-secret");
+      audit(address, options.method, JSON.parse(options.body));
+      return new Response(null, { status: 204 });
+    }
+    return fetch(url, options);
+  };
+}

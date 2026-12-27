@@ -8,7 +8,8 @@ import styles from "./chat-layout.module.css";
 const destinations = [
   { href: "/", label: "Czat", icon: "chat" },
   { href: "/history", label: "Historia", icon: "history" },
-  { href: "/upload", label: "Baza wiedzy", icon: "knowledge" },
+  { href: "/upload", label: "Baza wiedzy", icon: "knowledge", admin: true },
+  { href: "/admin/security", label: "Bezpieczeństwo", icon: "history", admin: true },
   { href: "/email-triage", label: "Triage", icon: "triage" },
   { href: "/misje", label: "Misje", icon: "mission" },
   { href: "/briefing", label: "Briefing", icon: "history" },
@@ -16,13 +17,14 @@ const destinations = [
   { href: "/dashboard", label: "Podróże", icon: "travel" },
 ] as const;
 
-export default function ChatNavigation({ title, name, avatar, disableNew, disableLogout, leaving, onNew, onLogout }: {
+export default function ChatNavigation({ title, name, avatar, disableNew, disableLogout, leaving, canManageKnowledge, onNew, onLogout }: {
   title: string;
   name: string;
   avatar?: string;
   disableNew: boolean;
   disableLogout: boolean;
   leaving: boolean;
+  canManageKnowledge: boolean;
   onNew: () => void;
   onLogout: () => void;
 }) {
@@ -98,7 +100,7 @@ export default function ChatNavigation({ title, name, avatar, disableNew, disabl
           <span aria-hidden="true">+</span> Nowa rozmowa
         </button>
         <nav className={styles.links} aria-label="Nawigacja główna">
-          {destinations.map(({ href, label, icon }) => (
+          {destinations.filter((destination) => !("admin" in destination) || canManageKnowledge).map(({ href, label, icon }) => (
             <Link key={href} href={href} prefetch={false} aria-current={href === "/" ? "page" : undefined}
               onClick={() => setNavigationOpen(false)}>
               <span className={styles.navIcon} data-icon={icon} aria-hidden="true">{icon === "travel" ? "✈︎" : ""}</span>

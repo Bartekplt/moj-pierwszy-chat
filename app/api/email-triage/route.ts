@@ -4,6 +4,7 @@ import { triageBatchLength, triageMailLimit, triagePriorities, type TriageItem }
 import { getChatModelId } from "../../../lib/model.ts";
 import { requestUser } from "../../../lib/server/auth.ts";
 import { triageEmail } from "../../../lib/server/email-triage.ts";
+import { reserveUsage, usageFailureResponse, usageMeter, UsageDenied } from "../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 import { createKnowledgeSearch } from "../../../lib/server/search-knowledge-tool.ts";
 
@@ -21,6 +22,8 @@ export async function POST(request: Request) {
   const auth = await requestUser(request);
   if (!auth) return json({ error: "Zaloguj się ponownie, żeby posortować maile." }, 401);
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
+  const ticket = await reserveUsage(auth.session, "email-triage", getChatModelId());
+  if ("status" in ticket) return usageFailureResponse(ticket);
 
   const parsed = input.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return json({ error: "Nie udało się odczytać tekstu lub wklejony tekst jest za długi." }, 400);
@@ -38,13 +41,17 @@ export async function POST(request: Request) {
     provider: { require_parameters: true, allow_fallbacks: false },
   });
 
-  const search = createKnowledgeSearch(auth.client);
+  const meter = usageMeter(auth.session, { endpoint: "email-triage", ticket });
+  // Pierwszy zapis z formularza obejmuje pierwsze wywołanie, także gdy jest nim wyszukiwanie.
+  const triageMeter: typeof meter = (_endpoint, model) => meter("email-triage", model);
+  const search = createKnowledgeSearch(auth.client, triageMeter);
   const items = await Promise.all(messages.map(async (message, index): Promise<TriageItem> => {
     const number = index + 1;
     if (message.length > mailLength) return { number, error: "Mail jest za długi. Skróć go do 12 000 znaków i spróbuj ponownie." };
     try {
-      return { number, email: await triageEmail(message, model, search, request.signal) };
-    } catch {
+      return { number, email: await triageEmail(message, model, search, request.signal, triageMeter, modelId) };
+    } catch (error) {
+      if (error instanceof UsageDenied) return { number, error: error.message };
       return { number, error: "Nie udało się uzyskać poprawnego wyniku dla tego maila. Spróbuj posortować go ponownie." };
     }
   }));

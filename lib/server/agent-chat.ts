@@ -24,6 +24,11 @@ import { createSpreadsheetTool } from "./spreadsheet-tool.ts";
 import { commerceQuestionField, extractUserProfile, profileFacts, profileInstructions,
   type UserProfile } from "./user-profile.ts";
 import { z } from "zod";
+import { chatInputError } from "./input-validation.ts";
+import { logSecurityEvent } from "./security-store.ts";
+import { containsPesel } from "./pesel.ts";
+import { blockedResponse, protectedOutput } from "./output-validation.ts";
+import { UsageDenied, usageFailureResponse, type UsageFailure, type UsageMeter, type UsageTicket } from "./rate-limit.ts";
 import {
   APICallError,
   convertToModelMessages,
@@ -82,34 +87,23 @@ export async function chatResponse(
     save: (profile: UserProfile, signal: AbortSignal) => Promise<boolean>;
   },
   authorizeTurn?: () => Promise<Response | null>,
+  meter?: UsageMeter,
+  ticket?: UsageTicket,
 ) {
   let messages: ChatMessage[];
   let userMessage: ChatMessage;
   const documents = new Map<string, ChatDocument>();
+  const checkChatText = (message: ChatMessage) => {
+    const files = message.parts.filter((part) => part.type === "file");
+    return chatInputError(messageText(message), files.length > 0, files.map(({ filename }) => filename ?? ""));
+  };
 
   try {
     if (!body || typeof body !== "object" || !("messages" in body)) {
       throw new Error("Brak wiadomości");
     }
     messages = await validateUIMessages<ChatMessage>({ messages: body.messages });
-    for (const message of messages) {
-      const files = message.parts.filter((part) => part.type === "file");
-      if (files.length > 1 || (files.length && message.role !== "user")) {
-        return new Response(IMAGE_INPUT_ERROR, { status: 400 });
-      }
-      const file = files[0];
-      if (!file) continue;
-      if (DOCUMENT_TYPES.includes(file.mediaType)) {
-        const document = decodeDocument(file);
-        if (!document) return new Response(DOCUMENT_INPUT_ERROR, { status: 400 });
-        documents.set(file.mediaType, document);
-      } else if (!isValidPhoto(file)) {
-        return new Response(IMAGE_INPUT_ERROR, { status: 400 });
-      }
-    }
-    const lastMessage = messages.at(-1);
     if (
-      !messages.length ||
       messages.some((message) =>
         !["user", "assistant"].includes(message.role) ||
         message.parts.some((part) =>
@@ -121,15 +115,45 @@ export async function chatResponse(
             (part.type === "dynamic-tool" && Object.hasOwn(chatToolLabels, part.toolName))
           )),
         ),
-      ) ||
-      lastMessage?.role !== "user" ||
-      (saveTurn && !chatIdPattern.test(lastMessage.id)) ||
-      !lastMessage.parts.some((part) => (part.type === "text" && part.text.trim()) || part.type === "file")
+      )
     ) {
       throw new Error("Nieprawidłowe wiadomości");
     }
+    const lastMessage = messages.at(-1);
+    if (lastMessage?.role !== "user") {
+      throw new Error("Nieprawidłowe wiadomości");
+    }
+    const inputError = checkChatText(lastMessage);
+    if (inputError) {
+      await logSecurityEvent(session, "odrzucone wejście", inputError);
+      return new Response(inputError, { status: 400 });
+    }
+    messages = messages.filter((message) => message.role === "user"
+      ? !checkChatText(message) : !containsPesel(messageText(message)));
+    for (const message of messages) {
+      const files = message.parts.filter((part) => part.type === "file");
+      if (files.length > 1 || (files.length && message.role !== "user")) {
+        await logSecurityEvent(session, "odrzucone wejście", IMAGE_INPUT_ERROR);
+        return new Response(IMAGE_INPUT_ERROR, { status: 400 });
+      }
+      const file = files[0];
+      if (!file) continue;
+      if (DOCUMENT_TYPES.includes(file.mediaType)) {
+        const document = decodeDocument(file);
+        if (!document) {
+          await logSecurityEvent(session, "odrzucone wejście", DOCUMENT_INPUT_ERROR);
+          return new Response(DOCUMENT_INPUT_ERROR, { status: 400 });
+        }
+        documents.set(file.mediaType, document);
+      } else if (!isValidPhoto(file)) {
+        await logSecurityEvent(session, "odrzucone wejście", IMAGE_INPUT_ERROR);
+        return new Response(IMAGE_INPUT_ERROR, { status: 400 });
+      }
+    }
+    if (saveTurn && !chatIdPattern.test(lastMessage.id)) throw new Error("Nieprawidłowy identyfikator");
     userMessage = lastMessage;
   } catch {
+    await logSecurityEvent(session, "odrzucone wejście", "Nieprawidłowa struktura wiadomości w czacie.");
     return new Response("Nieprawidłowa rozmowa. Wpisz niepustą wiadomość.", { status: 400 });
   }
 
@@ -167,12 +191,17 @@ export async function chatResponse(
     const answerTo = profile !== undefined && previousQuestion && !profile?.preferences[previousQuestion] ? previousQuestion : undefined;
     const proposedProfile = extractUserProfile(userText, answerTo);
     const newFacts = profileFacts(proposedProfile);
+    const containsBaseInstructions = protectedOutput(assistantInstructions);
     let profileSaved = false;
     const canSaveProfile = profileStore && !plan && chatStepLimit > 1 && Object.keys(newFacts).length > 0;
     const zapiszProfil = canSaveProfile && tool({
       description: "Zapisuje wyłącznie fakty z bieżącej wiadomości, które serwer zweryfikował jako podane wprost.",
       inputSchema: z.strictObject({}),
       execute: async (_, { abortSignal }) => {
+        if (containsBaseInstructions(userText) || containsBaseInstructions(proposedProfile)) {
+          await logSecurityEvent(session, "zatrzymana odpowiedź", "Filtr zablokował zapis profilu.");
+          return { blad: blockedResponse };
+        }
         try {
           profileSaved = await profileStore.save(proposedProfile, abortSignal ?? task.signal);
           return profileSaved ? { zapamiętano: newFacts } : { blad: "Nie zapisano nowych informacji w profilu." };
@@ -191,17 +220,27 @@ export async function chatResponse(
     const sheetLinks = googleIds(messages.flatMap(({ role, parts }) =>
       role === "user" ? parts.flatMap((part) => part.type === "text" ? [part.text] : []) : [],
     ));
+    let toolUsageFailure: UsageFailure | undefined;
+    const toolMeter: UsageMeter = async (endpoint, model) => {
+      try {
+        return await meter?.(endpoint, model);
+      } catch (error) {
+        if (error instanceof UsageDenied) toolUsageFailure = error.failure;
+        throw error;
+      }
+    };
     const tools = task.limitTools({
       web_search: webSearchTool(openrouter),
       searchKnowledge: createSearchKnowledgeTool(client, task.signal,
-        messages.filter(({ role }) => role === "user").slice(-6).map((message) => messageText(message, "\n"))),
+        messages.filter(({ role }) => role === "user").slice(-6).map((message) => messageText(message, "\n")),
+        toolMeter),
       aktualnyCzas,
-      generujObraz: createImageTool(apiKey!, request.signal),
+      generujObraz: createImageTool(apiKey!, request.signal, toolMeter, session),
       czytajPdf: createPdfTool(documents.get(PDF_TYPE)),
       arkusze: createSpreadsheetTool(request, session, documents.get(XLSX_TYPE), sheetLinks),
       pogoda, waluty, swieta, wikipedia, kalkulator, czas,
       oswiadczeniaZdrowotneUE,
-      notatki: createNotesTool(session),
+      notatki: createNotesTool({ client, session }),
       ...(zapiszProfil ? { zapiszProfil } : {}),
       diagnostyka: createDiagnosticsTool(chatModel.modelId, (): string[] => Object.keys(tools), chatStepLimit),
     } satisfies Record<Exclude<ChatToolName, "zapiszProfil">, unknown>);
@@ -261,6 +300,7 @@ export async function chatResponse(
     const instructions = `${assistantInstructions}\n\nBieżąca data (Europe/Warsaw): ${new Date().toLocaleDateString("pl-PL", { timeZone: "Europe/Warsaw" })}.` +
       (zapiszProfil ? "\n\nPo użyciu zapiszProfil odpowiedz na pozostałą część wiadomości. Aplikacja sama potwierdzi zapisane fakty. Nie powtarzaj potwierdzenia." : "") +
       profileInstructions(profile ?? null);
+    const containsProtectedOutput = protectedOutput(instructions);
     const toolsWithoutProfile = (Object.keys(tools) as ChatToolName[]).filter((name) => name !== "zapiszProfil");
     const toolsWithoutSearch = toolsWithoutProfile.filter((name) => name !== "web_search");
     const toolsAfterKnowledge = toolsWithoutSearch.filter((name) => name !== "wikipedia");
@@ -270,7 +310,7 @@ export async function chatResponse(
     const result = streamText({
       model: trackedModel,
       tools,
-      stopWhen: isStepCount(chatStepLimit),
+      stopWhen: [isStepCount(chatStepLimit), () => Boolean(toolUsageFailure)],
       instructions,
       prepareStep: ({ stepNumber, steps, initialMessages }) => {
         hitStepLimit = stepNumber === chatStepLimit - 1;
@@ -330,6 +370,7 @@ export async function chatResponse(
       })), { tools }),
       abortSignal: task.signal,
       includeRawChunks: true,
+      onEnd: ({ usage, response }) => ticket?.record(usage, response.modelId),
       toolCallConcurrency: 1,
       maxRetries: 0,
       onStepEnd: ({ content, stepNumber }) => {
@@ -444,8 +485,10 @@ export async function chatResponse(
       writeChatText(controller, "knowledge-answer", answer);
     }
 
+    const modelText: string[] = [];
     const responseStream = result.stream.pipeThrough(new TransformStream<ChatStreamPart, ChatStreamPart>({
       transform(part, controller) {
+        if (part.type === "text-delta") modelText.push(part.text);
         if (part.type === "tool-call" && part.invalid && part.toolName === "generujObraz") {
           invalidImageCalls.add(part.toolCallId);
           controller.enqueue({ ...part, error: new ImageGenerationError("input") });
@@ -565,23 +608,18 @@ export async function chatResponse(
     }));
 
     // AI SDK 7: osobny konwerter strumienia do protokołu useChat.
-    let saveFailed = false;
-    let persisted = false;
+    let completedMessage: ChatMessage | undefined;
     const uiStream = toUIMessageStream({
       stream: responseStream,
       tools,
       originalMessages: messages,
       sendReasoning: false,
       sendSources: true,
-      onEnd: saveTurn && (async ({ responseMessage, outcome, isAborted, finishReason }) => {
-        if (isAborted || outcome.status !== "completed" || finishReason === "error" || modelFailure) return;
-        try {
-          persisted = await saveTurn(userMessage, responseMessage) === true;
-        } catch {
-          console.error("Nie udało się zapisać odpowiedzi czatu w Supabase.");
-          saveFailed = true;
+      onEnd: ({ responseMessage, outcome, isAborted, finishReason }) => {
+        if (!isAborted && outcome.status === "completed" && finishReason !== "error" && !modelFailure) {
+          completedMessage = responseMessage;
         }
-      }),
+      },
       messageMetadata: ({ part }) => {
         if (part.type === "start-step") {
           stepNumber++;
@@ -629,13 +667,70 @@ export async function chatResponse(
         return currentResponseError;
       },
     });
+    type Chunk = InferUIMessageChunk<ChatMessage>;
+    const chunks: Chunk[] = [];
+    const toolInputs = new Map<string, string>();
+    const displayedText: string[] = [];
+    for await (const chunk of uiStream) {
+      chunks.push(chunk);
+      if (chunk.type === "text-delta") displayedText.push(chunk.delta);
+      if (chunk.type === "tool-input-delta") {
+        toolInputs.set(chunk.toolCallId, (toolInputs.get(chunk.toolCallId) ?? "") + chunk.inputTextDelta);
+      }
+    }
+
+    if (toolUsageFailure) return usageFailureResponse(toolUsageFailure);
+
+    const blocked = containsProtectedOutput(modelText.join("")) || containsProtectedOutput(displayedText.join("")) ||
+      containsProtectedOutput([...toolInputs.values()]) || containsProtectedOutput(chunks) ||
+      containsProtectedOutput(completedMessage);
+    if (blocked) await logSecurityEvent(session, "zatrzymana odpowiedź", "Filtr zablokował odpowiedź czatu.");
+    const safeChunks = blocked ? chunks.flatMap((chunk): Chunk[] => {
+      if (chunk.type === "finish") return [
+        { type: "text-start", id: "blocked-response" },
+        { type: "text-delta", id: "blocked-response", delta: blockedResponse },
+        { type: "text-end", id: "blocked-response" },
+        containsProtectedOutput(chunk) ? { type: "finish", finishReason: chunk.finishReason } : chunk,
+      ];
+      if (chunk.type === "start" || chunk.type === "message-metadata" || chunk.type === "source-url" || chunk.type === "source-document") {
+        return containsProtectedOutput(chunk) ? [] : [chunk];
+      }
+      return [];
+    }) : chunks;
+    if (blocked && !safeChunks.some(({ type }) => type === "finish")) {
+      safeChunks.push(
+        { type: "text-start", id: "blocked-response" },
+        { type: "text-delta", id: "blocked-response", delta: blockedResponse },
+        { type: "text-end", id: "blocked-response" },
+        { type: "finish" },
+      );
+    }
+
+    if (saveTurn && completedMessage) {
+      try {
+        const safeUser: ChatMessage = containsProtectedOutput(userMessage.parts)
+          ? { ...userMessage, parts: [{ type: "text", text: blockedResponse }] } : userMessage;
+        const safeAssistant: ChatMessage = blocked ? {
+          ...completedMessage,
+          metadata: containsProtectedOutput(completedMessage.metadata) ? undefined : completedMessage.metadata,
+          parts: [{ type: "text", text: blockedResponse }],
+        } : completedMessage;
+        if (await saveTurn(safeUser, safeAssistant) === true) {
+          safeChunks.push({ type: "message-metadata", messageMetadata: { persisted: true } });
+        }
+      } catch {
+        console.error("Nie udało się zapisać odpowiedzi czatu w Supabase.");
+        safeChunks.push({ type: "error", errorText: chatSaveError });
+      }
+    }
+
     return createUIMessageStreamResponse({
-      stream: saveTurn ? uiStream.pipeThrough(new TransformStream<InferUIMessageChunk<ChatMessage>, InferUIMessageChunk<ChatMessage>>({
-        flush(controller) {
-          if (saveFailed) controller.enqueue({ type: "error", errorText: chatSaveError });
-          if (persisted) controller.enqueue({ type: "message-metadata", messageMetadata: { persisted: true } });
+      stream: new ReadableStream<Chunk>({
+        start(controller) {
+          for (const chunk of safeChunks) controller.enqueue(chunk);
+          controller.close();
         },
-      })) : uiStream,
+      }),
     });
   } catch {
     return new Response(currentResponseError, { status: 502 });

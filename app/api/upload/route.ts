@@ -1,9 +1,14 @@
+import { logSecurityEvent } from "../../../lib/server/security-store.ts";
+import { canManageKnowledge } from "../../../lib/server/admin.ts";
+import { blockedDocument, containsDocumentInstructions } from "../../../lib/server/input-validation.ts";
+import { getEmbeddingModelId } from "../../../lib/model.ts";
 import { z } from "zod";
 import {
   isKnowledgeDocumentId, knowledgeChunkingModes, knowledgeInputError, knowledgeUploadStreamType, splitKnowledgeContent,
   type KnowledgeUploadEvent, type KnowledgeUploadStage,
 } from "../../../lib/knowledge-base.ts";
 import { requestUser } from "../../../lib/server/auth.ts";
+import { reserveUsage, usageFailureResponse, usageMeter, UsageDenied } from "../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 
 export const maxDuration = 120;
@@ -30,16 +35,33 @@ function json(body: object, status: number) {
 export async function POST(request: Request) {
   const auth = await requestUser(request);
   if (!auth) {
+    await logSecurityEvent(null, "brak dostępu", "Próba dodania dokumentu bez sesji.");
     return json({ error: "Sesja wygasła. Wróć do czatu i zaloguj się ponownie." }, 401);
   }
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
+  if (!canManageKnowledge(auth.session)) {
+    await logSecurityEvent(auth.session, "brak dostępu", "Brak uprawnień do zarządzania bazą wiedzy.");
+    return json({ error: "Brak dostępu" }, 403);
+  }
+  const ticket = await reserveUsage(auth.session, "knowledge-upload", getEmbeddingModelId());
+  if ("status" in ticket) return usageFailureResponse(ticket);
 
   const parsed = inputSchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) return json({ error: "Podaj tytuł i treść dokumentu." }, 400);
+  if (!parsed.success) {
+    await logSecurityEvent(auth.session, "odrzucony dokument", "Nieprawidłowy formularz dokumentu.");
+    return json({ error: "Podaj tytuł i treść dokumentu." }, 400);
+  }
 
   const { title, content, chunkingMode, replaceIds = [] } = parsed.data;
   const error = knowledgeInputError(title, content);
-  if (error) return json({ error }, 422);
+  if (error) {
+    await logSecurityEvent(auth.session, "odrzucony dokument", "Brak wymaganej treści lub przekroczony limit długości dokumentu.");
+    return json({ error }, 422);
+  }
+  if (containsDocumentInstructions(title) || containsDocumentInstructions(content)) {
+    await logSecurityEvent(auth.session, "odrzucony dokument", "Wykryto polecenia skierowane do asystenta.");
+    return json({ error: blockedDocument }, 422);
+  }
 
   const { client } = auth;
   const trimmedTitle = title.trim();
@@ -61,6 +83,8 @@ export async function POST(request: Request) {
     return json({ error: "Nie udało się sprawdzić poprzedniej wersji dokumentu. Sprawdź połączenie i spróbuj ponownie." }, 503);
   }
 
+  const meter = usageMeter(auth.session, { endpoint: "knowledge-upload", ticket });
+
   async function importDocument(progress: (stage: KnowledgeUploadStage) => void): Promise<KnowledgeUploadEvent> {
     let stage: KnowledgeUploadStage = "split";
     let failureMessage: string | undefined;
@@ -71,7 +95,7 @@ export async function POST(request: Request) {
       stage = "embed";
       progress(stage);
       const { createKnowledgeEmbedder } = await import("../../../lib/server/knowledge-embeddings.ts");
-      const embed = createKnowledgeEmbedder(signal);
+      const embed = createKnowledgeEmbedder(signal, meter, "knowledge-upload");
       const embeddings = await embed(chunks);
       failureMessage = "Nie udało się uzupełnić embeddingów wcześniejszych fragmentów. Dokument nie został dodany. Spróbuj ponownie.";
       await db.fillMissingKnowledgeEmbeddings(client, embed, signal);
@@ -88,6 +112,7 @@ export async function POST(request: Request) {
       }
       return { type: "saved", title: trimmedTitle, chunkCount: chunks.length };
     } catch (error) {
+      if (error instanceof UsageDenied) return { type: "error", stage, message: error.message };
       const message = error instanceof Error && error.name === "KnowledgeUploadSetupError"
         ? "Zapis wymaga aktualizacji bazy wiedzy w Supabase. Skontaktuj się z administratorem."
         : failureMessage ?? stageErrors[stage];
@@ -122,8 +147,16 @@ export async function POST(request: Request) {
 
 export async function DELETE(request: Request) {
   const auth = await requestUser(request);
-  if (!auth) return json({ error: "Sesja wygasła. Wróć do czatu i zaloguj się ponownie." }, 401);
+  if (!auth) {
+    await logSecurityEvent(null, "brak dostępu", "Próba usunięcia dokumentu bez sesji.");
+    return json({ error: "Sesja wygasła. Wróć do czatu i zaloguj się ponownie." }, 401);
+  }
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
+
+  if (!canManageKnowledge(auth.session)) {
+    await logSecurityEvent(auth.session, "brak dostępu", "Brak uprawnień do zarządzania bazą wiedzy.");
+    return json({ error: "Brak dostępu" }, 403);
+  }
 
   const id = new URL(request.url).searchParams.get("id");
   if (!id || !isKnowledgeDocumentId(id)) return json({ error: "Nieprawidłowy identyfikator dokumentu." }, 400);

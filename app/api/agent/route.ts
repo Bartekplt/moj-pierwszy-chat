@@ -1,3 +1,6 @@
+import { logSecurityEvent } from "../../../lib/server/security-store.ts";
+import { reserveUsage, usageFailureResponse, usageMeter, type UsageTicket } from "../../../lib/server/rate-limit.ts";
+import { getChatModelId } from "../../../lib/model.ts";
 import { requestUser } from "../../../lib/server/auth.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 import { chatResponse } from "../../../lib/server/agent-chat.ts";
@@ -29,14 +32,27 @@ export async function POST(request: Request) {
     },
   };
   const startedAt = performance.now();
-  let body: unknown;
-  try { body = await request.json(); }
-  catch { return Response.json({ error: "Nieprawidłowe dane JSON." }, { status: 400 }); }
+  let malformedJson = false;
+  const body: unknown = await request.json().catch(() => { malformedJson = true; });
+  const mode = body && typeof body === "object" && "mode" in body ? body.mode : undefined;
+  let ticket: UsageTicket | undefined;
+  if (mode !== "sheet-write") {
+    const endpoint = mode === "chat" ? "chat" : mode === "analyze" ? "analysis" : "agent";
+    const reservation = await reserveUsage(session, endpoint, getChatModelId());
+    if ("status" in reservation) return usageFailureResponse(reservation);
+    ticket = reservation;
+  }
+  if (malformedJson) {
+    await logSecurityEvent(session, "odrzucone wejście", "Nieprawidłowe dane JSON w żądaniu agenta.");
+    return Response.json({ error: "Nieprawidłowe dane JSON." }, { status: 400 });
+  }
   if (!body || typeof body !== "object" || Array.isArray(body) || !("mode" in body)) {
+    await logSecurityEvent(session, "odrzucone wejście", "Brak trybu agenta.");
     return Response.json({ error: "Nie wskazano trybu agenta." }, { status: 400 });
   }
   if (body.mode === "chat") {
     if (!("conversationId" in body) || typeof body.conversationId !== "string" || !chatIdPattern.test(body.conversationId)) {
+      await logSecurityEvent(session, "odrzucone wejście", "Nieprawidłowy identyfikator rozmowy.");
       return new Response("Nieprawidłowy identyfikator rozmowy.", { status: 400 });
     }
     const conversationId = body.conversationId;
@@ -45,7 +61,7 @@ export async function POST(request: Request) {
     return chatResponse(request, body, auth, startedAt, undefined, async (user, assistant) => {
       if (!conversation) return false;
       const { saveChatTurn } = await import("../../../lib/supabase.ts");
-      return saveChatTurn(client, conversation, user, assistant);
+      return saveChatTurn(client, conversation, user, assistant, usageMeter(session));
     }, profileStore, async () => {
       try {
         const { prepareChatConversation } = await import("../../../lib/supabase.ts");
@@ -58,9 +74,10 @@ export async function POST(request: Request) {
           status: 503, headers: { "Cache-Control": "no-store" },
         });
       }
-    });
+    }, usageMeter(session), ticket);
   }
-  if (body.mode === "analyze") return analysisResponse(request, body, profileStore.load);
+  if (body.mode === "analyze") return analysisResponse(request, body, profileStore.load, session, ticket);
   if (body.mode === "sheet-write") return googleWriteResponse(request, body, session);
+  await logSecurityEvent(session, "odrzucone wejście", "Nieznany tryb agenta.");
   return Response.json({ error: "Nieznany tryb agenta." }, { status: 400 });
 }

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { POST } from "../app/api/dashboard/route.ts";
-import { cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { cookieForSession, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 import { getMonthlyCurrencyRate } from "../lib/server/nbp-rates.ts";
 import { readTravelEvents, travelStreamType } from "../lib/travel-dashboard-stream.ts";
 
 await initializeAuth();
+process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/model";
 
@@ -20,7 +21,7 @@ const holiday = (date, name, nationalHoliday = true) => ({ date, name, nationalH
 function mockSources(t, { noCity = false, broken = false, mszDown = false, rateLookupFallback = false, mszResponse, summaryReply,
   compare = false, compareMissing = false } = {}) {
   const calls = [];
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     const address = new URL(url);
     calls.push(address);
     if (address.hostname !== "openrouter.ai") {
@@ -100,17 +101,21 @@ function mockSources(t, { noCity = false, broken = false, mszDown = false, rateL
       }
       default: return assert.fail(`Nieoczekiwane źródło ${address.hostname}`);
     }
-  });
+  }));
   return calls;
 }
 
 test("API podróży wymaga sesji przed odczytem i waliduje formularz oraz pochodzenie", async (t) => {
-  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Nie wolno wykonywać żądań"); });
+  let usageCalls = 0;
+  t.mock.method(globalThis, "fetch", mockUsageFetch(() => assert.fail("Nie wolno wykonywać żądań do dostawców"), () => {
+    usageCalls++;
+    return Response.json(0);
+  }));
   assert.equal((await POST(request(null, { authenticated: false }))).status, 401);
   assert.equal((await POST(request(query, { origin: "https://inna.example" }))).status, 403);
   assert.equal((await POST(request({ city: " ", date: "2026-02-30" }))).status, 400);
   assert.equal((await POST(request({ ...query, compareCity: " tokio " }))).status, 400);
-  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(usageCalls, 2);
 });
 
 test("porównanie wysyła oba zestawy kart i poleca miasto na podstawie prognozy", async (t) => {
@@ -269,7 +274,7 @@ test("gdy NBP odrzuca zakres dat, karta liczy średnią z ostatnich notowań mie
 test("porównanie walut odczytuje JPY z tabeli A, gdy oba zapytania o samą walutę zwracają 404", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-22T12:00:00Z") });
   const paths = [];
-  t.mock.method(globalThis, "fetch", async (url) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url) => {
     paths.push(url.pathname);
     if (url.pathname.includes("/rates/a/jpy/")) return new Response(null, { status: 404 });
     if (url.pathname.includes("/rates/a/eur/")) return Response.json({ code: "EUR", rates: [{ mid: 4.2, effectiveDate: "2026-12-22" }] });
@@ -279,7 +284,7 @@ test("porównanie walut odczytuje JPY z tabeli A, gdy oba zapytania o samą walu
       { effectiveDate: "2026-11-23", rates: [{ code: "JPY", mid: 0.02 }, { code: "EUR", mid: 4.2 }] },
       { effectiveDate: "2026-12-22", rates: [{ code: "JPY", mid: 0.04 }, { code: "EUR", mid: 4.2 }] },
     ]);
-  });
+  }));
   const [tokio, berlin] = await Promise.all([getMonthlyCurrencyRate("JPY"), getMonthlyCurrencyRate("EUR")]);
   assert.equal(tokio.waluta, "JPY");
   assert.equal(tokio.kursPLN, 0.03);

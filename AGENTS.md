@@ -12,3 +12,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 - Tabela `briefings` jest świadomym wyjątkiem. Odczyt i zapis wykonuje wyłącznie serwer z kluczem Supabase secret. Rozmowy, wiadomości i profile nadal korzystają z sesji użytkownika.
 - Endpointy automatyzacji są świadomym wyjątkiem. Najpierw sprawdzają własny sekret w nagłówku `Authorization`. Endpointy dla użytkowników najpierw sprawdzają sesję. Odmowa dostępu zwraca `401` przed wywołaniem modelu.
+- Notatki zapisujemy i odczytujemy w tabeli `notes` przez klienta Supabase zweryfikowanej sesji użytkownika. Właściciela zapisu ustala baza z sesji, a RLS ogranicza dostęp do własnych wierszy. Notatek nie przechowujemy w pamięci serwera ani nie używamy do nich klucza secret.
+- Tabela `api_usage` jest świadomym wyjątkiem od używania sesji do zapisu. Po weryfikacji sesji serwer z kluczem Supabase secret rezerwuje wywołanie przez `reserve_metered_api_usage`, a po odpowiedzi uzupełnia ten sam wiersz danymi AI SDK. Limity na godzinę i dzień są wspólne dla płatnych funkcji użytkownika. Dzień zaczyna się o północy w strefie Europe/Warsaw. Limity nie obejmują crona ani webhooka.
+- Tabelę `security_events` czyta i zapisuje wyłącznie serwer z kluczem Supabase secret. Powody zdarzeń mają ustalone komunikaty bez treści rozmów i dokumentów. Limity logujemy nie częściej niż raz na 10 minut na osobę i rodzaj.
+- Panel `/admin/security` odczytuje dane dopiero po serwerowej weryfikacji zalogowanej osoby i jej adresu e-mail z `ADMIN_EMAILS`.

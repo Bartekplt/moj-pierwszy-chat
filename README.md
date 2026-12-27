@@ -57,7 +57,7 @@ Do grafiki można użyć własnego opisu albo jednej z trzech podpowiedzi pod cz
 - `wikipedia` — krótki wstęp z polskiej Wikipedii. Link do artykułu pojawia się w źródłach czatu.
 - `kalkulator` — dodawanie, odejmowanie, mnożenie lub dzielenie dwóch osobno podanych liczb.
 - `czas` — aktualny czas w wybranej strefie IANA. `aktualnyCzas` nadal podaje czas w Polsce.
-- `notatki` — do 20 notatek na sesję, każda do 500 znaków. Są w pamięci instancji serwera i znikają po jej restarcie.
+- `notatki` — prywatne notatki konta zapisane w Supabase, dostępne także po ponownym zalogowaniu. Każda może mieć do 500 znaków, a narzędzie pokazuje 20 najnowszych.
 - `diagnostyka` — nazwa modelu rozmowy, narzędzia, limit kroków i informacja tak/nie o wymaganych zmiennych.
 - `oswiadczeniaZdrowotneUE` — wyszukuje po składniku oświadczenia dla żywności i suplementów dla ludzi w [rejestrze Komisji Europejskiej](https://food.ec.europa.eu/food-safety/labelling-and-nutrition/nutrition-and-health-claims/eu-register-health-claims_en). Zwraca status, warunki i ograniczenia wpisu, a czat pokazuje link do źródła.
 

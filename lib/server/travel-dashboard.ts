@@ -1,4 +1,5 @@
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import type { UsageTicket } from "./rate-limit.ts";
 import { generateText } from "ai";
 import { z } from "zod";
 import { getCurrentTime } from "./chat-tools.ts";
@@ -67,6 +68,7 @@ async function summarize(
   { weather, holidays, time }: TravelCards,
   missingSources: string[],
   signal: AbortSignal,
+  ticket?: UsageTicket,
 ): Promise<TravelSummary> {
   const travelDay = new Date(`${date}T00:00:00Z`);
   travelDay.setUTCDate(travelDay.getUTCDate() + 2);
@@ -96,6 +98,7 @@ async function summarize(
         maxOutputTokens: 1024,
         maxRetries: 0,
         abortSignal: summarySignal,
+        onEnd: ({ usage, response }) => ticket?.record(usage, response.modelId),
       }));
       if (finishReason === "stop" || finishReason === "length") {
         const completeSentences = [...sentences.segment(text.trim())]
@@ -179,6 +182,7 @@ export async function loadTravelDashboard(
   { city, date, compareCity }: z.infer<typeof travelInput>,
   requestSignal: AbortSignal,
   onEvent?: (event: TravelDashboardEvent) => void,
+  ticket?: UsageTicket,
 ) {
   const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(chatTimeoutMs)]);
   if (compareCity) {
@@ -193,7 +197,7 @@ export async function loadTravelDashboard(
       ? { cityIndex: null, reasons: ["Brakuje danych o jednym z miast, aby je porównać."] }
       : first.coordinates === second.coordinates
       ? { cityIndex: null, reasons: ["Obie nazwy wskazują to samo miasto. Wybierz inną miejscowość."] }
-      : await recommendTravelCity([first, second], date, signal);
+      : await recommendTravelCity([first, second], date, signal, ticket);
     onEvent?.({ type: "recommendation", recommendation });
     return { cities: cities.map((result) => "blad" in result ? result
       : { destination: result.destination, ...result.cards, missingSources: result.missingSources }), recommendation };
@@ -202,7 +206,7 @@ export async function loadTravelDashboard(
   const result = await loadTravelCards(city, date, signal, onEvent);
   if ("blad" in result) return result;
   const { destination, cards, missingSources } = result;
-  const summary = await summarize(date, cards, missingSources, signal);
+  const summary = await summarize(date, cards, missingSources, signal, ticket);
   onEvent?.({ type: "summary", summary });
   return { destination, ...cards, summary };
 }

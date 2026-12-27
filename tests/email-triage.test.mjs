@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { POST as triage } from "../app/api/email-triage/route.ts";
-import { cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { cookieForSession, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 
 await initializeAuth();
+process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
 
 const origin = "http://localhost";
 
@@ -44,7 +45,7 @@ test("triage odczytuje bazę przed modelem, sprawdza cytaty i sortuje stabilnie 
   const upcoming = new Set();
   const calls = [];
   let catalogs = 0;
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     const { pathname } = new URL(url);
     if (pathname === "/rest/v1/documents") {
       catalogs++;
@@ -105,7 +106,7 @@ test("triage odczytuje bazę przed modelem, sprawdza cytaty i sortuje stabilnie 
     return Response.json({
       choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(result) } }],
     });
-  });
+  }));
 
   const excess = Array(11).fill("Mail").join("\n---\n");
   assert.equal((await triage(request(excess))).status, 400);

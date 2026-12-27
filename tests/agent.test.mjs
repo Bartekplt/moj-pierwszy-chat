@@ -10,7 +10,7 @@ import { POST } from "../app/api/agent/route.ts";
 import { DELETE as deleteHistory } from "../app/api/history/[id]/route.ts";
 import { DELETE as clearProfile, GET as readProfile, PATCH as editProfile } from "../app/api/profile/route.ts";
 import { chatToolLabels, markChatInterrupted, prepareAgentMessages } from "../lib/chat.ts";
-import { cookieForSession, cookieName, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { authUrl, cookieForSession, cookieName, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 import { requestUser } from "../lib/server/auth.ts";
 import { chatResponse } from "../lib/server/agent-chat.ts";
 import { generatePicture, validateImagePrompt } from "../lib/server/image-generation.ts";
@@ -21,6 +21,7 @@ import { extractUserProfile, profileInstructions, sanitizeUserProfile } from "..
 // Dane i odpowiedzi testowe; bez .env i bez prawdziwych wywołań modeli.
 process.env.NODE_ENV = "test";
 await initializeAuth();
+process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
 process.env.SHEET_CONFIRMATION_SECRET = "test-only-secret-for-sheet-confirmations";
 process.env.OPENROUTER_API_KEY = "test-only-key";
 process.env.OPENROUTER_MODEL = "test/chat-model";
@@ -88,8 +89,13 @@ test("narzędzia codzienne działają przez czat, a Wikipedia i rejestr UE dodaj
   ]);
   const modelRequests = [];
   const publicRequests = [];
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     const address = new URL(url);
+    if (address.origin === authUrl && address.pathname === "/rest/v1/notes") {
+      assert.equal(options.method, "POST");
+      assert.deepEqual(JSON.parse(options.body), { content: "Sprawdzić stany magazynowe" });
+      return new Response(null, { status: 201 });
+    }
     if (address.hostname !== "openrouter.ai") {
       publicRequests.push(address);
       assert.equal(options.headers.Authorization, undefined);
@@ -118,7 +124,7 @@ test("narzędzia codzienne działają przez czat, a Wikipedia i rejestr UE dodaj
     return new Response(event({ tool_calls: toolCalls }, null) + event({}, "tool_calls") + "data: [DONE]\n\n", {
       headers: { "Content-Type": "text/event-stream" },
     });
-  });
+  }));
 
   const chat = client();
   await chat.sendMessage({ text: "Sprawdź prognozę, kurs, święta i Wikipedię. Oblicz 17 × 23, podaj czas w Tokio, zapisz notatkę i wykonaj diagnostykę." });
@@ -197,13 +203,13 @@ function samplePdf(text = "Oferta hurtowa: 65 PLN", content = `BT /F1 14 Tf 20 1
 test("PDF przechodzi przez czat, a model dostaje tekst z numerem strony bez bajtów pliku", async () => {
   const file = samplePdf();
   const modelRequests = [];
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = mockUsageFetch(async (url, options) => {
     assert.equal(String(url), "https://openrouter.ai/api/v1/chat/completions");
     const body = JSON.parse(options.body);
     assert.ok(!JSON.stringify(body).includes(file.url));
     modelRequests.push(body);
     return modelRequests.length === 1 ? streamReply({ name: "czytajPdf", input: {} }) : streamReply();
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Jaka jest cena z załączonej oferty?", files: [file] });
   assert.equal(chat.status, "ready");
@@ -215,7 +221,7 @@ test("PDF przechodzi przez czat, a model dostaje tekst z numerem strony bez bajt
 });
 
 test("uszkodzony lub podszywający się za PDF załącznik daje bezpieczny komunikat", async () => {
-  globalThis.fetch = async () => assert.fail("Nie wywołuj modelu przy błędnym nagłówku");
+  globalThis.fetch = mockUsageFetch(async () => assert.fail("Nie wywołuj modelu przy błędnym nagłówku"));
   const response = await POST(request({ mode: "chat", conversationId: randomUUID(), messages: [{
     id: "pdf", role: "user", parts: [{ ...samplePdf(), url: `data:application/pdf;base64,${png}` }],
   }] }));
@@ -233,7 +239,7 @@ test("czat odczytuje XLSX i zwraca edytowaną kopię tylko przeglądarce", async
   const file = { type: "file", mediaType: XLSX_TYPE, filename: "zakupy.xlsx", url: `data:${XLSX_TYPE};base64,${content}` };
   const modelRequests = [];
   const browserRequests = [];
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = mockUsageFetch(async (url, options) => {
     assert.equal(String(url), "https://openrouter.ai/api/v1/chat/completions");
     const body = JSON.parse(options.body);
     assert.ok(!JSON.stringify(body).includes(file.url));
@@ -244,7 +250,7 @@ test("czat odczytuje XLSX i zwraca edytowaną kopię tylko przeglądarce", async
       case 3: return streamReply({ name: "arkusze", input: { zrodlo: "xlsx", operacja: "edycja", karta: "Zakupy", zakres: "B2", wartosci: [[70]] } });
       default: return streamReply();
     }
-  };
+  });
   const chat = client(browserRequests);
   await chat.sendMessage({ text: "Odczytaj B2:C2.", files: [file] });
   assert.equal(chat.status, "ready");
@@ -280,7 +286,7 @@ test("Google Sheets czyta podany arkusz i zapisuje wyłącznie po potwierdzeniu 
     ...(operacja === "edycja" && { wartosci: [[70]] }),
   } });
   try {
-    globalThis.fetch = async (input, options) => {
+    globalThis.fetch = mockUsageFetch(async (input, options) => {
       if (String(input) === "https://openrouter.ai/api/v1/chat/completions") {
         const body = JSON.parse(options.body);
         assert.ok(!JSON.stringify(body).includes("test-only-google-token"));
@@ -305,7 +311,7 @@ test("Google Sheets czyta podany arkusz i zapisuje wyłącznie po potwierdzeniu 
         return Response.json({ updatedCells: 1 });
       }
       return Response.json({ values: [[value]] });
-    };
+    });
     const chat = client([], session);
     await chat.sendMessage({ text: `Odczytaj B2 z karty Zakupy https://docs.google.com/spreadsheets/d/${id}/edit` });
     const toolRead = modelRequests[1].messages.find((message) => message.role === "tool");
@@ -340,7 +346,7 @@ test("Google Sheets czyta podany arkusz i zapisuje wyłącznie po potwierdzeniu 
 });
 
 test("agent kontroluje sesję i tryb przed jakimkolwiek wywołaniem dostawcy", async () => {
-  globalThis.fetch = async () => assert.fail("Nie wolno wywoływać dostawcy");
+  globalThis.fetch = mockUsageFetch(async () => assert.fail("Nie wolno wywoływać dostawcy"));
   for (const mode of ["chat", "analyze", "sheet-write"]) {
     for (const Cookie of ["", `${cookieName}=fake`, cookieForSession({ iat: 0 })]) {
       assert.equal((await POST(request({ mode }, { Cookie }))).status, 401);
@@ -380,13 +386,13 @@ test("agent używa zapisanych preferencji w nowej rozmowie i rozpoznaje odpowied
     },
   };
   const instructions = [];
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     assert.equal(new URL(url).hostname, "openrouter.ai");
     const body = JSON.parse(options.body);
     instructions.push(JSON.stringify(body.messages[0]));
     if (body.tool_choice?.function?.name === "zapiszProfil") return streamReply({ name: "zapiszProfil" });
     return streamReply({ text: "Jasne, dopasuję wskazówki." });
-  });
+  }));
   const makeChat = () => client([], headers(), undefined, async (request) =>
     chatResponse(request, await request.json(), await requestUser(request), performance.now(), 10, undefined, store));
   const chat = makeChat();
@@ -443,7 +449,7 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
   let conversationTitle = null;
   let conversationExists = false;
   const storedProfile = { name: null, preferences: { sales_channel: "Allegro" } };
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     const address = new URL(url);
     if (address.hostname === "openrouter.ai") {
       const modelRequest = JSON.parse(options.body);
@@ -576,7 +582,7 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
     }
     assert.equal(select, "id::text,turn_key,role,content,position::text");
     return Response.json([...saved.values()].flat());
-  });
+  }));
 
   assert.equal((await POST(request(body, { Cookie: "" }))).status, 401);
   assert.equal(modelFinished, false);
@@ -658,7 +664,7 @@ test("narzędzie obrazu przekazuje plik do UI i tylko krótki tekst do modelu", 
   const modelRequests = [];
   const browserRequests = [];
   let imageCalls = 0;
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = mockUsageFetch(async (url, options) => {
     assert.equal(String(url), "https://openrouter.ai/api/v1/chat/completions");
     const body = JSON.parse(options.body);
     if (body.modalities) {
@@ -673,7 +679,7 @@ test("narzędzie obrazu przekazuje plik do UI i tylko krótki tekst do modelu", 
     assert.ok(!JSON.stringify(body.messages).includes(png), "Żaden krok nie może zawierać pliku wygenerowanego obrazu");
     return modelRequests.length === 1
       ? streamReply({ name: "generujObraz", input: { prompt: "Kot obok opakowania" } }) : streamReply();
-  };
+  });
   const chat = client(browserRequests);
   await chat.sendMessage({ text: "Wygeneruj obraz: Kot obok opakowania" });
   assert.equal(chat.status, "ready");
@@ -701,7 +707,7 @@ test("narzędzie obrazu przekazuje plik do UI i tylko krótki tekst do modelu", 
 test("błąd generowania pozostaje błędem narzędzia, bez danych dostawcy i ponawiania obrazu", async () => {
   let chatCalls = 0;
   let imageCalls = 0;
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = mockUsageFetch(async (_url, options) => {
     const body = JSON.parse(options.body);
     if (body.modalities) {
       imageCalls++;
@@ -711,7 +717,7 @@ test("błąd generowania pozostaje błędem narzędzia, bez danych dostawcy i po
     if (chatCalls === 1) return streamReply({ name: "generujObraz", input: { prompt: "Kot" } });
     assert.ok(!JSON.stringify(body).includes("SECRET-UPSTREAM-DETAIL"));
     return streamReply();
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Wygeneruj kota" });
   assert.equal(chat.status, "ready");
@@ -723,7 +729,7 @@ test("błąd generowania pozostaje błędem narzędzia, bez danych dostawcy i po
 
 test("dziesiąty krok nie wykonuje narzędzia i pokazuje zebrane dane, gdy model nie podsumuje wyników", async () => {
   let calls = 0;
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = mockUsageFetch(async (_url, options) => {
     calls++;
     if (calls === 10) {
       const body = JSON.parse(options.body);
@@ -731,7 +737,7 @@ test("dziesiąty krok nie wykonuje narzędzia i pokazuje zebrane dane, gdy model
       assert.match(JSON.stringify(body.messages), /To ostatni krok\. Podsumuj/);
     }
     return streamReply({ name: "kalkulator", input: { operacja: "pomnoz", a: 17, b: 23 }, id: `calc-${calls}` });
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Pomnóż 17 przez 23." });
   assert.equal(chat.status, "ready");
@@ -760,7 +766,7 @@ for (const separator of ["\n", ""]) {
     "10. **Podsumowanie:** podaj dzienny zysk i różnicę do celu."];
     const previousResults = ["480 EUR = 2040 PLN", "2220", "18.5", "19.7", "19.3", "1544", "1224", "306", "56"];
     let modelCalls = 0;
-    t.mock.method(globalThis, "fetch", async (url, options) => {
+    t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
       if (new URL(url).hostname === "api.nbp.pl") {
         return Response.json({ code: "EUR", rates: [{ mid: 4.25, effectiveDate: "2026-11-20" }] });
       }
@@ -788,7 +794,7 @@ for (const separator of ["\n", ""]) {
       assert.equal(body.tool_choice.function.name, name);
       const input = step === 1 ? { waluta: "EUR", kwota: 480 } : operations[step - 2];
       return streamReply({ name, input, id: `profit-${step}` });
-    });
+    }));
     const chat = client();
     await chat.sendMessage({ text: ["Policz zysk stoiska.", ...steps].join(separator) });
     const answer = chat.messages.at(-1);
@@ -801,7 +807,7 @@ for (const separator of ["\n", ""]) {
 
 test("etykiety zachowują kolejność i powtórzenia narzędzi, wiele źródeł nie dubluje wyszukiwania", async () => {
   let calls = 0;
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = mockUsageFetch(async (_url, options) => {
     const body = JSON.parse(options.body);
     if (body.modalities) return Response.json({ model: "test/image", choices: [{ message: {
       images: [{ image_url: { url: imageUrl } }],
@@ -816,7 +822,7 @@ test("etykiety zachowują kolejność i powtórzenia narzędzi, wiele źródeł 
     ] });
     if (calls === 3) return streamReply({ name: "generujObraz", input: { prompt: "Ilustracja" } });
     return streamReply();
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Zbierz informacje, a potem stwórz ilustrację." });
   assert.equal(chat.status, "ready");
@@ -831,8 +837,8 @@ test("etykiety zachowują kolejność i powtórzenia narzędzi, wiele źródeł 
 
 test("naturalne zakończenie odpowiedzi w dziewiątym kroku nie jest oznaczane jako przerwanie", async () => {
   let calls = 0;
-  globalThis.fetch = async () => ++calls < 9
-    ? streamReply({ name: "aktualnyCzas", id: `clock-${calls}` }) : streamReply();
+  globalThis.fetch = mockUsageFetch(async () => ++calls < 9
+    ? streamReply({ name: "aktualnyCzas", id: `clock-${calls}` }) : streamReply());
   const chat = client();
   await chat.sendMessage({ text: "Sprawdź daty i odpowiedz." });
   assert.equal(chat.status, "ready");
@@ -843,9 +849,9 @@ test("naturalne zakończenie odpowiedzi w dziewiątym kroku nie jest oznaczane j
 
 test("przy limicie zachowuje tekst z wcześniejszych kroków oraz ostatnie podsumowanie", async () => {
   let calls = 0;
-  globalThis.fetch = async () => ++calls < 10
+  globalThis.fetch = mockUsageFetch(async () => ++calls < 10
     ? streamReply({ name: "aktualnyCzas", id: `clock-${calls}`, prefixText: calls === 1 ? "Zbieram informacje. " : "" })
-    : streamReply();
+    : streamReply());
   const chat = client();
   await chat.sendMessage({ text: "Sprawdź daty." });
   const text = chat.messages.at(-1).parts.filter((part) => part.type === "text").map((part) => part.text).join("");
@@ -855,9 +861,9 @@ test("przy limicie zachowuje tekst z wcześniejszych kroków oraz ostatnie podsu
 
 test("awaria modelu podczas podsumowania zachowuje ustalenia i komunikat o limicie", async () => {
   let calls = 0;
-  globalThis.fetch = async () => ++calls === 10
+  globalThis.fetch = mockUsageFetch(async () => ++calls === 10
     ? new Response("SZCZEGÓŁY AWARII DOSTAWCY", { status: 503 })
-    : streamReply({ name: "kalkulator", id: `count-${calls}`, input: { operacja: "dodaj", a: 2, b: 3 } });
+    : streamReply({ name: "kalkulator", id: `count-${calls}`, input: { operacja: "dodaj", a: 2, b: 3 } }));
   const chat = client();
   await chat.sendMessage({ text: "Oblicz 2 + 3" });
   const text = chat.messages.at(-1).parts.filter((part) => part.type === "text").map((part) => part.text).join("");
@@ -880,7 +886,7 @@ for (const { label, rain, limit, expectedTools } of [
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-29T23:30:00Z") });
     let modelCalls = 0;
     let forecastCalls = 0;
-    t.mock.method(globalThis, "fetch", async (url, options) => {
+    t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
       const address = new URL(url);
       if (address.hostname === "geocoding-api.open-meteo.com") {
         assert.equal(address.searchParams.get("name"), "Kraków");
@@ -923,7 +929,7 @@ for (const { label, rain, limit, expectedTools } of [
       }
       assert.match(priorResults, new RegExp(`wynik.+${perShift * 4}`));
       return streamReply({ text: `1 grudnia w Krakowie szansa opadów to ${rain}%. ${perShift} × 4 = ${perShift * 4} osłon.` });
-    });
+    }));
 
     const chat = limit ? client([], headers(), undefined, async (request) =>
       chatResponse(request, await request.json(), await requestUser(request), performance.now(), limit)) : client();
@@ -952,7 +958,7 @@ const shippingRequest = "Policz, ile paczek możemy wysłać w Polsce od jutra d
 function mockShippingModel(t, summary) {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-22T12:00:00Z") });
   let modelCalls = 0;
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     if (new URL(url).hostname === "nagerholidays.com") {
       assert.equal(new URL(url).pathname, "/api/v4/Holidays/PL/2026");
       return Response.json([{ date: "2026-11-11", name: "Independence Day", nationalHoliday: true, subdivisionCodes: null, holidayTypes: ["Public"] }]);
@@ -970,7 +976,7 @@ function mockShippingModel(t, summary) {
     }
     assert.match(priorResults, /240/);
     return summary();
-  });
+  }));
 }
 
 test("plan wysyłek używa kolejno czasu, świąt i kalkulatora", async (t) => {
@@ -1012,9 +1018,9 @@ for (const [caseName, summary] of [
 test("awaria modelu w drugim kroku pokazuje numer kroku i zachowuje datę", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-22T12:00:00Z") });
   let modelCalls = 0;
-  t.mock.method(globalThis, "fetch", async () => ++modelCalls === 1
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async () => ++modelCalls === 1
     ? streamReply({ name: "aktualnyCzas", id: "clock" })
-    : Response.json({ error: { message: "SZCZEGÓŁY AWARII DOSTAWCY" } }, { status: 503 }));
+    : Response.json({ error: { message: "SZCZEGÓŁY AWARII DOSTAWCY" } }, { status: 503 })));
   const chat = client();
   await chat.sendMessage({ text: shippingRequest });
   const answer = chat.messages.at(-1);
@@ -1034,7 +1040,7 @@ test("w trybie deweloperskim limit 16 obejmuje wywołania w jednym kroku i natyw
   process.env.NODE_ENV = "development";
   let modelCalls = 0;
   let apiCalls = 0;
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = mockUsageFetch(async (url, options) => {
     if (new URL(url).hostname === "api.nbp.pl") {
       apiCalls++;
       const date = new URL(url).pathname.split("/").at(-2);
@@ -1051,7 +1057,7 @@ test("w trybie deweloperskim limit 16 obejmuje wywołania w jednym kroku i natyw
     assert.equal(body.tool_choice, "none");
     assert.ok(!body.tools.some(({ type }) => type === "openrouter:web_search"));
     return streamReply();
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Wyszukaj informacje i przelicz kwoty." });
   const answer = chat.messages.at(-1);
@@ -1064,10 +1070,10 @@ test("w trybie deweloperskim limit 16 obejmuje wywołania w jednym kroku i natyw
   assert.ok(answer.parts.some((part) => part.type === "text" && part.text.includes("Zatrzymałem się po 16 wywołaniach")));
 });
 
-test("Stop anuluje aktywne żądanie modelu i zachowuje tekst oraz wynik narzędzia", async (t) => {
+test("Stop anuluje aktywne żądanie modelu przed wysłaniem buforowanej odpowiedzi", async (t) => {
   let modelCalls = 0;
   const pending = Promise.withResolvers();
-  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (_url, { signal }) => {
     if (++modelCalls === 1) return streamReply({
       name: "kalkulator", input: { operacja: "dodaj", a: 2, b: 3 }, prefixText: "Zacząłem obliczenia.",
     });
@@ -1075,17 +1081,12 @@ test("Stop anuluje aktywne żądanie modelu i zachowuje tekst oraz wynik narzęd
     return new Promise((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
-  });
+  }));
   const chat = client([], headers(), ({ isAbort, message }) => {
     if (isAbort) chat.messages = markChatInterrupted(chat.messages, message);
   });
-  const receivedResult = Promise.withResolvers();
-  const unsubscribe = chat["~registerMessagesCallback"](() => {
-    if (chat.messages.at(-1)?.metadata?.partialResults?.length) receivedResult.resolve();
-  });
-  t.after(unsubscribe);
   const response = chat.sendMessage({ text: "Oblicz, ile to 2 + 3." });
-  const [signal] = await Promise.all([pending.promise, receivedResult.promise]);
+  const signal = await pending.promise;
   await chat.stop();
   await response;
   assert.equal(signal.aborted, true);
@@ -1094,20 +1095,20 @@ test("Stop anuluje aktywne żądanie modelu i zachowuje tekst oraz wynik narzęd
   assert.equal(chat.messages.length, 2);
   const answer = chat.messages.at(-1);
   assert.equal(answer.metadata.interrupted, true);
-  assert.deepEqual(answer.metadata.partialResults, ["Wynik obliczenia: 5."]);
-  assert.ok(answer.parts.some((part) => part.type === "text" && part.text === "Zacząłem obliczenia."));
+  assert.equal(answer.metadata.partialResults, undefined);
+  assert.ok(!answer.parts.some((part) => part.type === "text" && part.text === "Zacząłem obliczenia."));
 });
 
 test("Stop przed pierwszą odpowiedzią zostawia dopisek i można wysłać kolejną wiadomość", async (t) => {
   let modelCalls = 0;
   const pending = Promise.withResolvers();
-  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (_url, { signal }) => {
     if (++modelCalls > 1) return streamReply();
     pending.resolve(signal);
     return new Promise((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
-  });
+  }));
   const browserRequests = [];
   const chat = client(browserRequests, headers(), ({ isAbort, message }) => {
     if (isAbort) chat.messages = markChatInterrupted(chat.messages, message);
@@ -1127,7 +1128,7 @@ test("Stop przed pierwszą odpowiedzią zostawia dopisek i można wysłać kolej
 test("po błędzie pomija powtórzenie w kolejce i pokazuje wynik częściowy oraz przyczynę", async () => {
   let modelCalls = 0;
   let weatherCalls = 0;
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = mockUsageFetch(async (url, options) => {
     if (new URL(url).hostname === "geocoding-api.open-meteo.com") {
       weatherCalls++;
       return Response.json({});
@@ -1139,7 +1140,7 @@ test("po błędzie pomija powtórzenie w kolejce i pokazuje wynik częściowy or
     ] });
     assert.equal(JSON.parse(options.body).tool_choice, "none");
     return streamReply({ text: "" });
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Oblicz 2 + 3 i sprawdź pogodę." });
   const answer = chat.messages.at(-1);
@@ -1159,7 +1160,7 @@ test("przekroczenie czasu narzędzia pokazuje czytelny błąd i przerywa ponawia
   t.mock.method(AbortSignal, "timeout", (ms) => originalTimeout(ms === 10_000 ? 40 : ms));
   let modelCalls = 0;
   let weatherCalls = 0;
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = mockUsageFetch(async (url, options) => {
     if (new URL(url).hostname === "geocoding-api.open-meteo.com") {
       weatherCalls++;
       await new Promise((resolve) => setTimeout(resolve, 60));
@@ -1168,7 +1169,7 @@ test("przekroczenie czasu narzędzia pokazuje czytelny błąd i przerywa ponawia
     if (++modelCalls === 1) return streamReply({ name: "pogoda", input: { miasto: "Warszawa" } });
     assert.equal(JSON.parse(options.body).tool_choice, "none");
     return streamReply({ text: "" });
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Sprawdź pogodę w Warszawie." });
   const answer = chat.messages.at(-1);
@@ -1184,11 +1185,11 @@ test("limit czasu całego zadania kończy strumień ze statystykami i zebranym w
   const originalTimeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", (ms) => originalTimeout(ms > 59_000 ? 45 : ms));
   let modelCalls = 0;
-  globalThis.fetch = async () => {
+  globalThis.fetch = mockUsageFetch(async () => {
     if (++modelCalls === 1) return streamReply({ name: "kalkulator", input: { operacja: "dodaj", a: 2, b: 3 } });
     await new Promise((resolve) => setTimeout(resolve, 70));
     return streamReply();
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Zbierz wyniki po obliczeniu." });
   const answer = chat.messages.at(-1);
@@ -1203,11 +1204,11 @@ test("limit czasu wyszukiwania natywnego przerywa żądanie do OpenRouter", asyn
   const originalTimeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", (ms) => originalTimeout(ms === 10_000 ? 35 : ms));
   let signal;
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = mockUsageFetch(async (_url, options) => {
     signal = options.signal;
     await new Promise((resolve) => setTimeout(resolve, 70));
     return streamReply();
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Wyszukaj informacje." });
   const answer = chat.messages.at(-1);
@@ -1223,23 +1224,23 @@ test("walidacja opisów obrazu, odmowa oraz brak identyfikatora z API", async ()
     assert.equal(validateImagePrompt(value).success, false);
   }
   assert.equal(validateImagePrompt({ prompt: "🐈".repeat(500) }).success, true);
-  globalThis.fetch = async () => Response.json({ choices: [{ message: { images: [{ image_url: { url: imageUrl } }] } }] });
+  globalThis.fetch = mockUsageFetch(async () => Response.json({ choices: [{ message: { images: [{ image_url: { url: imageUrl } }] } }] }));
   const result = await generatePicture({ apiKey: "test-only-key", prompt: "Kot", signal: new AbortController().signal });
   assert.equal(result.modelId, null);
   for (const [payload, expected] of [[{ choices: [{ message: { content: "Odmowa", images: [] } }] }, imageFailureMessages.empty],
     [{ choices: [{ message: { images: [{ image_url: { url: "https://obca.example/image.png" } }] } }] }, imageFailureMessages.format]]) {
-    globalThis.fetch = async () => Response.json(payload);
+    globalThis.fetch = mockUsageFetch(async () => Response.json(payload));
     await assert.rejects(generatePicture({ apiKey: "test-only-key", prompt: "Kot", signal: new AbortController().signal }), { message: expected });
   }
 });
 
 test("błędny opis wygenerowany przez agenta pokazuje błąd parametrów i nie wywołuje obrazu", async () => {
   let calls = 0;
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = mockUsageFetch(async (_url, options) => {
     const body = JSON.parse(options.body);
     assert.equal(body.modalities, undefined, "Błędny opis nie może uruchomić płatnego generowania");
     return ++calls === 1 ? streamReply({ name: "generujObraz", input: { prompt: "x".repeat(501) } }) : streamReply();
-  };
+  });
   const chat = client();
   await chat.sendMessage({ text: "Wygeneruj wnętrze salonu z kuchnią i jadalnią." });
   assert.equal(chat.status, "ready");

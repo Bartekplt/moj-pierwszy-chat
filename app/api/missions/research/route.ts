@@ -4,6 +4,7 @@ import { z } from "zod";
 import { getChatModelId, webSearchTool } from "../../../../lib/model.ts";
 import { researchTopicLimit, type ResearchResult } from "../../../../lib/research-mission.ts";
 import { requestUser } from "../../../../lib/server/auth.ts";
+import { reserveUsage, usageFailureResponse } from "../../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../../lib/server/origin.ts";
 
 export const runtime = "nodejs";
@@ -16,8 +17,11 @@ function json(body: ResearchResult | { error: string }, status = 200) {
 }
 
 export async function POST(request: Request) {
-  if (!await requestUser(request)) return json({ error: "Zaloguj się ponownie, żeby uruchomić misję." }, 401);
+  const auth = await requestUser(request);
+  if (!auth) return json({ error: "Zaloguj się ponownie, żeby uruchomić misję." }, 401);
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
+  const ticket = await reserveUsage(auth.session, "research", getChatModelId());
+  if ("status" in ticket) return usageFailureResponse(ticket);
 
   const parsed = input.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return json({ error: `Wpisz temat o długości od 1 do ${researchTopicLimit} znaków.` }, 400);
@@ -41,6 +45,7 @@ export async function POST(request: Request) {
       abortSignal: request.signal,
       timeout: 45_000,
       maxRetries: 0,
+      onEnd: ({ usage, response }) => ticket.record(usage, response.modelId),
     });
 
     const sources = new Map<string, ResearchResult["sources"][number]>();

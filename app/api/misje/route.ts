@@ -3,6 +3,7 @@ import { comparisonCriteriaHint, inventoryInputLimit, missions, parseComparisonC
 import { getChatModelId } from "../../../lib/model.ts";
 import { requestUser } from "../../../lib/server/auth.ts";
 import { InventoryInputError, runInventoryMission } from "../../../lib/server/inventory-mission.ts";
+import { reserveUsage, usageFailureResponse, usageMeter, UsageDenied } from "../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 import { ComparisonSearchTimeout, runComparison, runMission } from "../../../lib/server/run-mission.ts";
 
@@ -19,6 +20,8 @@ export async function POST(request: Request) {
   const auth = await requestUser(request);
   if (!auth) return json({ error: "Zaloguj się ponownie, żeby uruchomić misję." }, 401);
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
+  const ticket = await reserveUsage(auth.session, "missions", getChatModelId());
+  if ("status" in ticket) return usageFailureResponse(ticket);
 
   const parsed = input.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return json({ error: "Nie udało się odczytać danych misji." }, 400);
@@ -61,6 +64,7 @@ export async function POST(request: Request) {
   const model = getChatModelId();
   if (!apiKey || !model) return json({ error: "Agent jest chwilowo niedostępny." }, 503);
 
+  const meter = usageMeter(auth.session, { endpoint: "missions", ticket });
   const deadline = AbortSignal.timeout(55_000);
   const signal = AbortSignal.any([request.signal, deadline]);
   try {
@@ -69,10 +73,11 @@ export async function POST(request: Request) {
         companies: [fields.data.company1, fields.data.company2, fields.data.company3],
         criteria,
         audience: fields.data.audience,
-      }, apiKey, model, signal)
-      : await runMission(mission, fields.data, apiKey, model, signal);
+      }, apiKey, model, signal, meter)
+      : await runMission(mission, fields.data, apiKey, model, signal, meter);
     return json({ ...result, completedAt: new Date().toISOString() });
   } catch (error) {
+    if (error instanceof UsageDenied) return usageFailureResponse(error.failure);
     return deadline.aborted || error instanceof ComparisonSearchTimeout
       ? json({ error: "Minął czas wykonania misji. Spróbuj ponownie lub zawęź temat." }, 504)
       : json({ error: "Nie udało się wykonać misji. Spróbuj ponownie." }, 502);

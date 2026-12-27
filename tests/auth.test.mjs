@@ -15,7 +15,7 @@ import { GET as googleCallback } from "../app/auth/callback/route.ts";
 import { loadGoogleProfile } from "../lib/server/google-profile.ts";
 import { GET as confirm } from "../app/login/confirm/route.ts";
 import { requestSession } from "../lib/server/auth.ts";
-import { cookieForSession, defaultUserId, initializeAuth, sessionFor } from "./supabase-auth-fixture.mjs";
+import { cookieForSession, defaultUserId, initializeAuth, sessionFor, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 
 await initializeAuth();
 
@@ -32,7 +32,9 @@ test("wszystkie chronione metody zwracają 401 przed odczytem danych żądania",
   assert.equal(request.bodyUsed, false);
 });
 
-test("serwer używa zweryfikowanej tożsamości i odrzuca błędne tokeny", async () => {
+test("serwer używa zweryfikowanej tożsamości i odrzuca błędne tokeny", async (t) => {
+  t.mock.method(globalThis, "fetch", mockUsageFetch(() => assert.fail("Niespodziewane wywołanie")));
+  process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
   const valid = cookieForSession();
   const request = makeRequest("/api/agent", {}, { Cookie: valid });
   const session = await requestSession(request);

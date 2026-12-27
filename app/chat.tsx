@@ -13,7 +13,7 @@ import styles from "./chat-layout.module.css";
 import { leaveProtectedScreen } from "./session-screen";
 import ToolSteps from "./tool-steps";
 import KnowledgeSources from "./knowledge-sources";
-import { chatSaveError, conversationHref, conversationNotFound, markChatInterrupted, prepareAgentMessages, type ChatMessage } from "../lib/chat";
+import { conversationHref, markChatInterrupted, prepareAgentMessages, type ChatMessage } from "../lib/chat";
 import { IMAGE_PROMPTS, imageFailureToShow, isGeneratedImage, matchesImageType, photoSelectionError } from "../lib/images";
 import { DOCUMENT_INPUT_ERROR, DOCUMENT_LIMIT, DOCUMENT_REQUEST_ERROR, DOCUMENT_TYPES, documentType, matchesDocumentType } from "../lib/documents";
 
@@ -28,6 +28,14 @@ const transport = new DefaultChatTransport<ChatMessage>({
         new Blob([body]).size > 4_400_000) throw new Error(DOCUMENT_REQUEST_ERROR);
     const response = await fetch(url, options);
     if (response.status === 401) window.location.replace("/login");
+    if (!response.ok) {
+      const contentType = response.headers.get("content-type");
+      const message = contentType?.includes("application/json")
+        ? (await response.json().catch(() => null))?.error
+        : contentType?.startsWith("text/plain") ? await response.text() : null;
+      if (typeof message === "string" && message.trim()) throw new Error(message);
+      throw new Error("Nie udało się uzyskać odpowiedzi. Spróbuj ponownie.");
+    }
     return response;
   },
 });
@@ -35,7 +43,7 @@ const transport = new DefaultChatTransport<ChatMessage>({
 const elapsedSeconds = new Intl.NumberFormat("pl-PL", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
 export default function Chat({ initialConversationId, initialMessages, initialConversationExists = false,
-  historyUnavailable = false, initialProfileName = null, initialConversationTitle, needsOnboarding, accountEmail, googleProfile }: {
+  historyUnavailable = false, initialProfileName = null, initialConversationTitle, needsOnboarding, accountEmail, canManageKnowledge, googleProfile }: {
   initialConversationId: string;
   initialMessages: ChatMessage[];
   initialConversationExists?: boolean;
@@ -44,6 +52,7 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
   initialConversationTitle?: string | null;
   needsOnboarding: boolean;
   accountEmail?: string;
+  canManageKnowledge: boolean;
   googleProfile: { name?: string; avatar?: string } | null;
 }) {
   const [conversationId, setConversationId] = useState(initialConversationId);
@@ -92,13 +101,6 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
   useEffect(() => {
     conversation.current?.scrollTo({ top: conversation.current.scrollHeight });
   }, [messages, status, generating]);
-
-  const errorMessage = error && (error.message === chatSaveError || error.message === conversationNotFound || error.message.startsWith("Brak konfiguracji:") ||
-      [DOCUMENT_REQUEST_ERROR, DOCUMENT_INPUT_ERROR].includes(error.message))
-    ? error.message
-    : messages.some((item) => item.parts.some((part) => part.type === "file" && part.mediaType.startsWith("image/") && item.role === "user"))
-    ? "Nie udało się przeanalizować zdjęcia. Model może być niedostępny lub nie obsługiwać obrazów. Sprawdź konfigurację modelu rozmowy."
-    : "Nie udało się uzyskać odpowiedzi. Sprawdź klucz, identyfikator modelu i środki w OpenRouter, a następnie spróbuj ponownie.";
 
   async function stopAgent() {
     if (!agentWorking || stopRequested.current) return;
@@ -226,7 +228,7 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
         conversationId === initialConversationId ? initialConversationTitle?.trim() || "Czat" : "Nowa rozmowa"
       )} name={googleProfile?.name || accountEmail || "Konto"} avatar={googleProfile?.avatar}
         disableNew={waiting || leaving} disableLogout={leaving || generating || startingConversation}
-        leaving={leaving} onNew={startConversation} onLogout={logout} />
+        leaving={leaving} canManageKnowledge={canManageKnowledge} onNew={startConversation} onLogout={logout} />
       <div className={styles.content}>
         <div className={styles.modeBar}>
           <nav className={styles.modes} aria-label="Tryb pracy">
@@ -341,7 +343,7 @@ export default function Chat({ initialConversationId, initialMessages, initialCo
           {startingConversation ? "Otwieram nową rozmowę…" : generating ? "Generuję obraz…" : readingAttachment ? "Wczytuję załącznik…" : status === "submitted" ? "Czekam na odpowiedź…" : "Agent pisze…"}
         </p>
       )}
-      {error && <p className="error" role="alert">{errorMessage}</p>}
+      {error && <p className="error" role="alert">{error.message}</p>}
       {imageError && <p className="error" role="alert">{imageError}</p>}
       <form className="chat-form" onSubmit={sendMessage}>
         <label htmlFor="message">Wiadomość</label>

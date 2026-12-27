@@ -6,6 +6,7 @@ import type { KnowledgeDocument } from "./knowledge-base.ts";
 import { packKnowledgeAnswer, unpackKnowledgeAnswer, type KnowledgeSource } from "./knowledge-sources.ts";
 import { isGeneratedImage } from "./images.ts";
 import type { UserDatabase } from "./server/auth.ts";
+import type { UsageMeter } from "./server/rate-limit.ts";
 import { generateConversationTitle } from "./server/conversation-title.ts";
 import { isCommercePreference, isEmptyStoredProfile, sanitizeUserProfile, type ProfileEdit, type UserProfile } from "./server/user-profile.ts";
 
@@ -64,6 +65,12 @@ export type Database = {
         Row: { name: string | null; preferences: unknown };
         Insert: { name?: string | null; preferences?: Record<string, string> };
         Update: { name?: string | null; preferences?: Record<string, unknown> };
+        Relationships: [];
+      };
+      notes: {
+        Row: { id: string | number; created_at: string; user_id: string; content: string };
+        Insert: { content: string };
+        Update: { content?: string };
         Relationships: [];
       };
       mission_runs: {
@@ -520,7 +527,7 @@ export async function prepareChatConversation(db: UserDatabase, chatKey: string,
   return data;
 }
 
-export async function saveChatTurn(db: UserDatabase, conversation: ConversationRef, user: ChatMessage, assistant: ChatMessage) {
+export async function saveChatTurn(db: UserDatabase, conversation: ConversationRef, user: ChatMessage, assistant: ChatMessage, meter: UsageMeter) {
   const userContent = messageContent(user);
   const assistantContent = messageContent(assistant);
   if (!assistantContent) return false;
@@ -555,7 +562,7 @@ export async function saveChatTurn(db: UserDatabase, conversation: ConversationR
     ], { defaultToNull: false }).abortSignal(signal);
     if (!error) {
       if (!last && conversation.title === null) {
-        const title = await generateConversationTitle(userContent, assistantContent);
+        const title = await generateConversationTitle(userContent, assistantContent, meter);
         const result = await db.from("conversations").update({ title })
           .eq("id", conversation.id).is("title", null).abortSignal(AbortSignal.timeout(8_000));
         if (result.error) logDatabaseError("title_conversation", result.status, result.error);

@@ -3,6 +3,7 @@ import { generateText, isStepCount, Output } from "ai";
 import { z } from "zod";
 import { comparisonCompanyFields, type ComparisonCompanies, type MissionDefinition, type MissionResult, type MissionSource } from "../missions.ts";
 import { webSearchTool } from "../model.ts";
+import type { UsageMeter } from "./rate-limit.ts";
 import { abortable, defaultChatStepLimit } from "./chat-task.ts";
 
 const segmenter = new Intl.Segmenter("pl", { granularity: "sentence" });
@@ -12,12 +13,13 @@ function isSentence(text: string) {
 }
 
 function createMissionAgent(
-  apiKey: string, modelId: string, signal: AbortSignal, settings: Pick<OpenRouterChatSettings, "reasoning"> = {},
+  apiKey: string, modelId: string, signal: AbortSignal, meter: UsageMeter, settings: Pick<OpenRouterChatSettings, "reasoning"> = {},
 ) {
   const openrouter = createOpenRouter({ apiKey });
 
   return {
     async search(input: unknown, instructions: string, steps: number, searchSignal = signal) {
+      const ticket = await meter("missions", modelId);
       const result = await generateText({
         model: openrouter.chat(modelId, { ...settings, extraBody: { max_tool_calls: 1 } }),
         tools: { web_search: webSearchTool(openrouter) },
@@ -31,6 +33,7 @@ function createMissionAgent(
         stopWhen: isStepCount(steps),
         abortSignal: searchSignal,
         maxRetries: 0,
+        onEnd: ({ usage, response }) => ticket?.record(usage, response.modelId),
       });
 
       searchSignal.throwIfAborted();
@@ -50,6 +53,7 @@ function createMissionAgent(
     },
 
     async structure<T>(schema: z.ZodType<T>, input: unknown, instructions: string) {
+      const ticket = await meter("missions", modelId);
       const result = await generateText({
         model: openrouter.chat(modelId, {
           ...settings,
@@ -66,6 +70,7 @@ function createMissionAgent(
         stopWhen: isStepCount(1),
         abortSignal: signal,
         maxRetries: 0,
+        onEnd: ({ usage, response }) => ticket?.record(usage, response.modelId),
       });
 
       signal.throwIfAborted();
@@ -77,9 +82,9 @@ function createMissionAgent(
 
 export async function runMission(
   mission: Extract<MissionDefinition, { kind: "report" }>, fields: Record<string, string>,
-  apiKey: string, modelId: string, signal: AbortSignal,
+  apiKey: string, modelId: string, signal: AbortSignal, meter: UsageMeter,
 ): Promise<MissionResult> {
-  const agent = createMissionAgent(apiKey, modelId, signal);
+  const agent = createMissionAgent(apiKey, modelId, signal, meter);
   const { findings, sources } = await agent.search(fields, [
     mission.instructions,
     "Przy każdym ustalonym fakcie zanotuj, która strona z wyników wyszukiwania go potwierdza. Zapisz jej adres obok faktu.",
@@ -144,15 +149,15 @@ export class ComparisonSearchTimeout extends Error {}
 export async function runComparison(
   mission: Extract<MissionDefinition, { kind: "comparison" }>,
   { companies, criteria, audience }: { companies: ComparisonCompanies; criteria: string[]; audience: string },
-  apiKey: string, modelId: string, signal: AbortSignal,
+  apiKey: string, modelId: string, signal: AbortSignal, meter: UsageMeter,
 ): Promise<MissionResult> {
-  const agent = createMissionAgent(apiKey, modelId, signal, { reasoning: { effort: "low" } });
+  const agent = createMissionAgent(apiKey, modelId, signal, meter, { reasoning: { effort: "low" } });
   const criteriaByKey = criteria.map((criterion, index) => ({ id: `criterion${index + 1}`, criterion }));
 
   // Zostaw 20 sekund na walidowane opracowanie w ramach limitu 55 sekund.
   const searchDeadline = AbortSignal.timeout(35_000);
   const searchSignal = AbortSignal.any([signal, searchDeadline]);
-  const research = await Promise.all(companies.map(async (company) => {
+  const searches = await Promise.allSettled(companies.map(async (company) => {
     try {
       const { findings, sources } = await abortable(searchSignal, () => agent.search({ company, criteria }, [
         "Szukaj tylko wskazanej firmy lub produktu. Uwzględnij wszystkie kryteria w wyszukiwaniu.",
@@ -164,6 +169,10 @@ export async function runComparison(
       return { findings: "", sources: [], timedOut: true };
     }
   }));
+  const research = searches.map((search) => {
+    if (search.status === "rejected") throw search.reason;
+    return search.value;
+  });
   if (research.every(({ timedOut }) => timedOut)) throw new ComparisonSearchTimeout();
   const warning = research.some(({ timedOut }) => timedOut)
     ? "Część wyszukiwań nie zmieściła się w limicie czasu. Tabela zawiera dane z ukończonych wyszukiwań."

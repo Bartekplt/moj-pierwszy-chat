@@ -131,6 +131,7 @@ export default function TravelDashboard({ today }: { today: string }) {
   const [lastQuery, setLastQuery] = useState<{ city: string; date: string; compareCity?: string }>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [summaryError, setSummaryError] = useState("");
   const activeRequest = useRef<AbortController | null>(null);
 
   useEffect(() => () => activeRequest.current?.abort(), []);
@@ -141,6 +142,7 @@ export default function TravelDashboard({ today }: { today: string }) {
     activeRequest.current = request;
     setLoading(true);
     setError("");
+    setSummaryError("");
     setLastQuery(query);
     setRecommendation(undefined);
     setResults([query.city, ...(query.compareCity ? [query.compareCity] : [])].map((name) => ({ destination: { city: name, date: query.date }, cards: {} })));
@@ -156,7 +158,12 @@ export default function TravelDashboard({ today }: { today: string }) {
       }
       if (!response.ok) {
         const failure = await response.json().catch(() => null);
-        setError(typeof failure?.error === "string" ? failure.error : "Nie udało się pobrać danych podróży.");
+        const message = typeof failure?.error === "string" ? failure.error : "Nie udało się pobrać danych podróży.";
+        if (response.status === 429 || response.status === 503) {
+          setSummaryError(message);
+          setResults([]);
+        }
+        else setError(message);
         return;
       }
       if (!response.body || !response.headers.get("content-type")?.startsWith(travelStreamType)) {
@@ -243,6 +250,10 @@ export default function TravelDashboard({ today }: { today: string }) {
       </header>
       <p className="status travel-status" role="status">{loading ? "Pobieram dane podróży…" : data && !error ? "Dane podróży są gotowe." : ""}</p>
       {error && <p className="error" role="alert">{error}</p>}
+      {summaryError && <aside className="travel-summary" aria-live="polite">
+        <h2>{compare ? "Rekomendacja" : "Podsumowanie"}</h2>
+        <p role="alert">{summaryError}</p>
+      </aside>}
       {data && results.length === 1 && <section className="travel-results" aria-labelledby="travel-destination">
         <header className="travel-destination">
           <div>
