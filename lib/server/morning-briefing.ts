@@ -12,8 +12,13 @@ const newsTopics = ["sztuczna inteligencja w małych firmach", "nowości w AI", 
 const city = "Piekary Śląskie";
 const sentences = new Intl.Segmenter("pl", { granularity: "sentence" });
 
-export async function createMorningBriefing(trigger: BriefingTrigger, signal: AbortSignal) {
+export async function createMorningBriefing(trigger: BriefingTrigger, signal: AbortSignal, startedAt = new Date()) {
   const store = briefingStore();
+  const createdAt = startedAt.toISOString();
+  if (trigger === "cron") {
+    const existing = await store.findCron(createdAt, signal);
+    if (existing) return { status: existing.status, createdAt: existing.created_at, alreadyExists: true as const };
+  }
   const sourceSignal = AbortSignal.any([signal, AbortSignal.timeout(toolTimeoutMs)]);
   const weatherPromise = findCity(city, "PL", sourceSignal)
     .then((location) => "blad" in location ? location : getCityForecast(location.place, undefined, sourceSignal));
@@ -96,8 +101,16 @@ export async function createMorningBriefing(trigger: BriefingTrigger, signal: Ab
     }
   }
 
-  await store.save({ status, content, trigger_type: trigger, sources }, AbortSignal.any([signal, AbortSignal.timeout(8_000)]));
-  return { status, content, sources };
+  const saved = await store.save(
+    { created_at: createdAt, status, content, trigger_type: trigger, sources },
+    AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+  );
+  if (!saved) {
+    const existing = await store.findCron(createdAt, signal);
+    if (!existing) throw new BriefingError("Nie udało się potwierdzić zapisu dzisiejszego briefingu.", 502);
+    return { status: existing.status, createdAt: existing.created_at, alreadyExists: true as const };
+  }
+  return { status, content, sources, createdAt, alreadyExists: false as const };
 }
 
 async function summarizeNumbers(facts: Record<string, number | null>, values: number[], signal: AbortSignal) {
@@ -117,7 +130,7 @@ async function summarizeNumbers(facts: Record<string, number | null>, values: nu
       "Kurs w PLN oznacza cenę jednej jednostki danej waluty.",
     prompt: JSON.stringify(facts),
     abortSignal: signal,
-    timeout: 40_000,
+    timeout: 35_000,
     maxRetries: 0,
   }).catch(() => {
     throw new BriefingError("Nie udało się wygenerować podsumowania briefingu.", 502);

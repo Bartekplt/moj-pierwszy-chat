@@ -1,14 +1,10 @@
 import Link from "next/link";
-import { formatBriefing } from "../../lib/briefing.ts";
+import { formatBriefing, formatBriefingTime } from "../../lib/briefing.ts";
 import { briefingStore, BriefingError } from "../../lib/server/briefing-store.ts";
 import { requirePageSession } from "../../lib/server/page-auth.ts";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Poranny briefing | Mój chatbot" };
-
-const dateFormat = new Intl.DateTimeFormat("pl-PL", {
-  dateStyle: "long", timeStyle: "short", timeZone: "Europe/Warsaw",
-});
 
 export default async function BriefingPage() {
   await requirePageSession("/briefing");
@@ -32,7 +28,7 @@ export default async function BriefingPage() {
       </header>
       {briefing ? (
         <article className="message-content" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-          <p><time dateTime={briefing.created_at}>{dateFormat.format(new Date(briefing.created_at))}</time> · {briefing.status}</p>
+          <p><time dateTime={briefing.created_at}>{formatBriefingTime(briefing.created_at)}</time> · {briefing.status}</p>
           {formatBriefing(briefing).split("\n\n").map((paragraph, index) => (
             <p key={index}>{paragraph.split("\n").map((line, lineIndex) => {
               const url = URL.parse(line);

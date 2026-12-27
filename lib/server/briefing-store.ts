@@ -1,6 +1,6 @@
 import "server-only";
 import { createClient } from "@supabase/supabase-js";
-import type { BriefingSources, BriefingStatus } from "../briefing.ts";
+import { briefingTimeZone, type BriefingSources, type BriefingStatus } from "../briefing.ts";
 
 export type BriefingTrigger = "ręcznie" | "cron" | "webhook";
 
@@ -16,7 +16,14 @@ type BriefingDatabase = {
           trigger_type: BriefingTrigger;
           sources: unknown;
         };
-        Insert: { content: string; status: BriefingStatus; trigger_type: BriefingTrigger; sources: BriefingSources };
+        Insert: {
+          id?: number;
+          created_at: string;
+          content: string;
+          status: BriefingStatus;
+          trigger_type: BriefingTrigger;
+          sources: BriefingSources;
+        };
         Update: Record<never, never>;
         Relationships: [];
       };
@@ -25,6 +32,22 @@ type BriefingDatabase = {
     Functions: Record<never, never>;
   };
 };
+
+type BriefingInsert = BriefingDatabase["public"]["Tables"]["briefings"]["Insert"];
+
+const dayMs = 86_400_000;
+const warsawDate = new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeZone: briefingTimeZone });
+const warsawOffset = new Intl.DateTimeFormat("en-US", { timeZoneName: "longOffset", timeZone: briefingTimeZone });
+
+function utcDayStart(timestamp: string) {
+  return Date.parse(`${warsawDate.format(new Date(timestamp))}T00:00:00Z`);
+}
+
+function warsawMidnight(utcDay: number) {
+  // W Warszawie zmiana czasu następuje po północy lokalnej i po północy UTC.
+  const offset = warsawOffset.formatToParts(utcDay).find((part) => part.type === "timeZoneName")?.value;
+  return new Date(utcDay).toISOString().replace("Z", offset?.replace("GMT", "") || "Z");
+}
 
 export class BriefingError extends Error {
   readonly status: number;
@@ -53,9 +76,23 @@ export function briefingStore() {
   }
 
   return {
-    async save(briefing: BriefingDatabase["public"]["Tables"]["briefings"]["Insert"], signal: AbortSignal) {
-      const { error } = await db.from("briefings").insert(briefing).abortSignal(signal);
+    async save(briefing: Omit<BriefingInsert, "id">, signal: AbortSignal) {
+      // Ujemny klucz dnia chroni zapisy cron przed wyścigiem. Sekwencja tabeli przydziela pozostałym wpisom dodatnie klucze.
+      const id = briefing.trigger_type === "cron" ? -utcDayStart(briefing.created_at) / dayMs : undefined;
+      const row: BriefingInsert = id === undefined ? briefing : { ...briefing, id };
+      const { error } = await db.from("briefings").insert(row).abortSignal(signal);
+      if (id !== undefined && error?.code === "23505") return false;
       if (error) throw new BriefingError("Nie udało się zapisać briefingu w Supabase.", 502);
+      return true;
+    },
+    async findCron(timestamp: string, signal: AbortSignal) {
+      const day = utcDayStart(timestamp);
+      const { data, error } = await db.from("briefings").select("created_at, status").eq("trigger_type", "cron")
+        .gte("created_at", warsawMidnight(day)).lt("created_at", warsawMidnight(day + dayMs))
+        .order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1)
+        .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(4_000)])).maybeSingle();
+      if (error) throw new BriefingError("Nie udało się sprawdzić, czy dzisiejszy briefing już istnieje.", 502);
+      return data;
     },
     async latest() {
       const { data, error } = await db.from("briefings").select("content, created_at, status, sources")
