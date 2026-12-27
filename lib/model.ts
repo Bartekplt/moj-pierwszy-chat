@@ -1,3 +1,9 @@
+import type { createOpenRouter } from "@openrouter/ai-sdk-provider";
+
+export function webSearchTool(openrouter: ReturnType<typeof createOpenRouter>) {
+  return openrouter.tools.webSearch({ engine: "native", maxResults: 3 });
+}
+
 export function getChatModelId() {
   return process.env.OPENROUTER_MODEL?.trim();
 }

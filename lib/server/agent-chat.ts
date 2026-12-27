@@ -1,7 +1,7 @@
 import type { AuthenticatedUser } from "./auth.ts";
 import { assistantInstructions } from "./assistant-persona.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
-import { getChatModelId } from "../model.ts";
+import { getChatModelId, webSearchTool } from "../model.ts";
 import { createSearchKnowledgeTool } from "./search-knowledge-tool.ts";
 import { knowledgeNoAnswer, readKnowledgeAnswer, type KnowledgeCandidate, type KnowledgeSource } from "../knowledge-sources.ts";
 import { aktualnyCzas, czas, kalkulator, createDiagnosticsTool } from "./chat-tools.ts";
@@ -13,7 +13,7 @@ import { ImageGenerationError } from "./image-errors.ts";
 import { imageFailureMessages } from "../image-errors.ts";
 import { chatIdPattern, chatSaveError, chatToolLabels, type ChatMessage, type ChatToolName, type ChatToolStep } from "../chat.ts";
 import { partialToolResult } from "./partial-tool-result.ts";
-import { abortable, ChatToolError, createChatTask, sourceTimeoutMessage, toolTimeoutMs } from "./chat-task.ts";
+import { abortable, ChatToolError, createChatTask, defaultChatStepLimit, sourceTimeoutMessage, toolTimeoutMs } from "./chat-task.ts";
 import { isValidPhoto } from "./image-input.ts";
 import { IMAGE_INPUT_ERROR, IMAGE_TYPES } from "../images.ts";
 import { DOCUMENT_INPUT_ERROR, DOCUMENT_TYPES, PDF_TYPE, XLSX_TYPE } from "../documents.ts";
@@ -75,7 +75,7 @@ export async function chatResponse(
   body: unknown,
   { client, session }: AuthenticatedUser,
   startedAt = performance.now(),
-  chatStepLimit = 10,
+  chatStepLimit = defaultChatStepLimit,
   saveTurn?: (user: ChatMessage, assistant: ChatMessage) => Promise<boolean | void>,
   profileStore?: {
     load: (signal: AbortSignal) => Promise<UserProfile | null>;
@@ -192,7 +192,7 @@ export async function chatResponse(
       role === "user" ? parts.flatMap((part) => part.type === "text" ? [part.text] : []) : [],
     ));
     const tools = task.limitTools({
-      web_search: openrouter.tools.webSearch({ maxResults: 3, engine: "native" }),
+      web_search: webSearchTool(openrouter),
       searchKnowledge: createSearchKnowledgeTool(client, task.signal,
         messages.filter(({ role }) => role === "user").slice(-6).map((message) => messageText(message, "\n"))),
       aktualnyCzas,

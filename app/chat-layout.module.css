@@ -189,6 +189,13 @@
 }
 .navIcon[data-icon="knowledge"] { border-radius: 3px; }
 .navIcon[data-icon="knowledge"]::after { content: ""; position: absolute; inset: 3px 4px auto; border-top: 1.4px solid currentColor; }
+.navIcon[data-icon="triage"] { height: 11px; border: 1.4px solid currentColor; border-radius: 2px; }
+.navIcon[data-icon="triage"]::after {
+  content: ""; position: absolute; top: -1px; left: 3px; width: 6px; height: 6px;
+  border: solid currentColor; border-width: 0 1.4px 1.4px 0; transform: rotate(45deg);
+}
+.navIcon[data-icon="mission"] { border: 1.4px solid currentColor; border-radius: 50%; }
+.navIcon[data-icon="mission"]::after { content: ""; position: absolute; inset: 3px; border: 1.4px solid currentColor; border-radius: 50%; }
 .navIcon[data-icon="travel"] { font-size: 1rem; line-height: 15px; }
 
 .content { grid-area: content; display: flex; flex-direction: column; min-width: 0; min-height: 0; }

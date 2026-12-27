@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { POST as logout } from "../app/api/logout/route.ts";
 import { POST as chat } from "../app/api/agent/route.ts";
+import { POST as triage } from "../app/api/email-triage/route.ts";
+import { POST as mission } from "../app/api/misje/route.ts";
+import { POST as research } from "../app/api/missions/research/route.ts";
 import { POST as dashboard } from "../app/api/dashboard/route.ts";
+import { DELETE as removeMission } from "../app/api/misje/[id]/route.ts";
 import { DELETE as history } from "../app/api/history/[id]/route.ts";
 import * as profile from "../app/api/profile/route.ts";
 import * as upload from "../app/api/upload/route.ts";
@@ -22,7 +26,7 @@ const makeRequest = (path, body = {}, headers = {}) => new Request(`http://local
 
 test("wszystkie chronione metody zwracają 401 przed odczytem danych żądania", async () => {
   const request = makeRequest("/api/agent");
-  for (const handle of [chat, dashboard, history, profile.GET, profile.POST, profile.PATCH, profile.DELETE, upload.POST, upload.DELETE, logout]) {
+  for (const handle of [chat, dashboard, research, mission, triage, history, removeMission, profile.GET, profile.POST, profile.PATCH, profile.DELETE, upload.POST, upload.DELETE, logout]) {
     assert.equal((await handle(request, { params: Promise.resolve({ id: "unused" }) })).status, 401);
   }
   assert.equal(request.bodyUsed, false);
@@ -71,6 +75,9 @@ test("potwierdzenie rejestracji bez kodu wraca do logowania", async () => {
 
 test("powrót po logowaniu zachowuje wewnętrzny adres i odrzuca zewnętrzne adresy", async () => {
   const { loginPath, safeReturnPath } = await import("../lib/auth/return-path.ts");
+  assert.equal(loginPath("/email-triage"), "/login?next=%2Femail-triage");
+  assert.equal(loginPath("/misje"), "/login?next=%2Fmisje");
+  assert.equal(loginPath("/missions"), "/login?next=%2Fmissions");
   assert.equal(safeReturnPath("/?conversation=abc"), "/?conversation=abc");
   assert.equal(loginPath("/upload?view=all"), "/login?next=%2Fupload%3Fview%3Dall");
   for (const address of ["https://other.example/upload", "//other.example", "/\\other.example",

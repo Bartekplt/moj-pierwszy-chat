@@ -6,9 +6,62 @@ import { isKnowledgeSourceEligible } from "../knowledge-sources.ts";
 import { documentKnowledgeCompany, resolveKnowledgeCompany, sameKnowledgeCompany } from "./knowledge-companies.ts";
 import { productPriceSearchQuery } from "./knowledge-search-queries.ts";
 
-export function createSearchKnowledgeTool(db: UserDatabase, signal: AbortSignal, userTurns: string[]) {
+export function createKnowledgeSearch(db: UserDatabase) {
   let nextReference = 1;
   let catalog: ReturnType<typeof import("../supabase.ts").loadKnowledgeDocumentOpenings> | undefined;
+  return async (question: string, userTurns: string[], searchSignal: AbortSignal, requestedCompany?: string) => {
+    const scope = resolveKnowledgeCompany(userTurns, requestedCompany);
+    if (scope.ambiguous || scope.unconfirmed) return { fragments: [], unconfirmedCompany: true };
+    const company = scope.company;
+    let stage = "source_catalog";
+    try {
+      const { loadKnowledgeDocumentOpenings, matchKnowledgeChunks } = await import("../supabase.ts");
+      catalog ??= loadKnowledgeDocumentOpenings(db, searchSignal);
+      const documents = await catalog;
+      const provenance = new Map(documents.map(({ id, title, opening }) =>
+        [id, documentKnowledgeCompany(title, opening, company)]));
+      const allowed = company ? [...provenance].flatMap(([id, name]) =>
+        name && sameKnowledgeCompany(name, company) ? [id] : []) : undefined;
+      if (allowed?.length === 0) return { company, fragments: [] };
+
+      stage = "load_embedding";
+      const { embedKnowledgeQuestion, createKnowledgeEmbedder } = await import("./knowledge-embeddings.ts");
+      if (typeof embedKnowledgeQuestion !== "function") throw new Error("MissingEmbeddingExport");
+      stage = "embedding";
+      const priceQuery = productPriceSearchQuery(userTurns.at(-1) ?? "", company);
+      const embeddings = priceQuery
+        ? await createKnowledgeEmbedder(searchSignal)([question, priceQuery])
+        : [await embedKnowledgeQuestion(question, searchSignal)];
+      stage = "search";
+      const batches = await Promise.all(embeddings.map((embedding) => matchKnowledgeChunks(db, embedding, searchSignal, allowed)));
+      const matches = batches.flat()
+        .filter(({ documentId, similarity }) => (!allowed || allowed.includes(documentId)) && isKnowledgeSourceEligible(similarity))
+        .sort((left, right) => right.similarity - left.similarity);
+      const selected = new Map<string, (typeof matches)[number]>();
+      for (const match of matches) {
+        if (!selected.has(match.chunkId)) selected.set(match.chunkId, match);
+        if (selected.size === 3) break;
+      }
+      return {
+        company: company ?? null,
+        fragments: [...selected.values()].map(({ documentId, ...match }) => ({
+          ...match, company: provenance.get(documentId) ?? null, reference: "K" + nextReference++,
+        })),
+      };
+    } catch (error) {
+      searchSignal.throwIfAborted();
+      console.error("Błąd wyszukiwania w bazie wiedzy", {
+        stage,
+        status: APICallError.isInstance(error) ? error.statusCode : undefined,
+        errorType: error instanceof TypeError ? "TypeError" : undefined,
+      });
+      throw new ChatToolError("Nie udało się przeszukać bazy wiedzy. Spróbuj ponownie.");
+    }
+  };
+}
+
+export function createSearchKnowledgeTool(db: UserDatabase, signal: AbortSignal, userTurns: string[]) {
+  const search = createKnowledgeSearch(db);
   return tool({
     description: "Używaj przy każdym pytaniu o firmę, ofertę, ceny, zasady i regulamin. " +
       "Zwraca do trzech pasujących fragmentów z tytułem, podobieństwem i oznaczeniem do cytowania.",
@@ -18,55 +71,7 @@ export function createSearchKnowledgeTool(db: UserDatabase, signal: AbortSignal,
       company: z.string().trim().min(1).max(120).optional()
         .describe("Firma, o którą pyta użytkownik. Podaj ją, jeśli wynika z jego pytania lub kontekstu. Nie podstawiaj firmy wywnioskowanej z tytułu źródła."),
     }),
-    execute: async ({ question, company: requestedCompany }, { abortSignal }) => {
-      const searchSignal = abortSignal ?? signal;
-      const scope = resolveKnowledgeCompany(userTurns, requestedCompany);
-      if (scope.ambiguous || scope.unconfirmed) return { fragments: [], unconfirmedCompany: true };
-      const company = scope.company;
-      let stage = "source_catalog";
-      try {
-        const { loadKnowledgeDocumentOpenings, matchKnowledgeChunks } = await import("../supabase.ts");
-        catalog ??= loadKnowledgeDocumentOpenings(db, searchSignal);
-        const documents = await catalog;
-        const provenance = new Map(documents.map(({ id, title, opening }) =>
-          [id, documentKnowledgeCompany(title, opening, company)]));
-        const allowed = company ? [...provenance].flatMap(([id, name]) =>
-          name && sameKnowledgeCompany(name, company) ? [id] : []) : undefined;
-        if (allowed?.length === 0) return { company, fragments: [] };
-
-        stage = "load_embedding";
-        const { embedKnowledgeQuestion, createKnowledgeEmbedder } = await import("./knowledge-embeddings.ts");
-        if (typeof embedKnowledgeQuestion !== "function") throw new Error("MissingEmbeddingExport");
-        stage = "embedding";
-        const priceQuery = productPriceSearchQuery(userTurns.at(-1) ?? "", company);
-        const embeddings = priceQuery
-          ? await createKnowledgeEmbedder(searchSignal)([question, priceQuery])
-          : [await embedKnowledgeQuestion(question, searchSignal)];
-        stage = "search";
-        const batches = await Promise.all(embeddings.map((embedding) => matchKnowledgeChunks(db, embedding, searchSignal, allowed)));
-        const matches = batches.flat()
-          .filter(({ documentId, similarity }) => (!allowed || allowed.includes(documentId)) && isKnowledgeSourceEligible(similarity))
-          .sort((left, right) => right.similarity - left.similarity);
-        const selected = new Map<string, (typeof matches)[number]>();
-        for (const match of matches) {
-          if (!selected.has(match.chunkId)) selected.set(match.chunkId, match);
-          if (selected.size === 3) break;
-        }
-        return {
-          company: company ?? null,
-          fragments: [...selected.values()].map(({ documentId, ...match }) => ({
-            ...match, company: provenance.get(documentId) ?? null, reference: "K" + nextReference++,
-          })),
-        };
-      } catch (error) {
-        searchSignal.throwIfAborted();
-        console.error("Błąd wyszukiwania w bazie wiedzy", {
-          stage,
-          status: APICallError.isInstance(error) ? error.statusCode : undefined,
-          errorType: error instanceof TypeError ? "TypeError" : undefined,
-        });
-        throw new ChatToolError("Nie udało się przeszukać bazy wiedzy. Spróbuj ponownie.");
-      }
-    },
+    execute: ({ question, company }, { abortSignal }) =>
+      search(question, userTurns, abortSignal ?? signal, company),
   });
 }

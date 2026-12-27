@@ -1,4 +1,6 @@
 import "server-only";
+import { z } from "zod";
+import { inventoryMissionId, inventoryProductLimit, type InventoryMissionResult, type InventoryRun } from "./missions.ts";
 import type { ChatMessage } from "./chat.ts";
 import type { KnowledgeDocument } from "./knowledge-base.ts";
 import { packKnowledgeAnswer, unpackKnowledgeAnswer, type KnowledgeSource } from "./knowledge-sources.ts";
@@ -64,6 +66,12 @@ export type Database = {
         Update: { name?: string | null; preferences?: Record<string, unknown> };
         Relationships: [];
       };
+      mission_runs: {
+        Row: { id: string | number; created_at: string; user_id: string; mission: string; input: string | null; result: string | null };
+        Insert: { mission: string; input: string; result: string };
+        Update: Record<never, never>;
+        Relationships: [];
+      };
       conversations: { Row: Conversation; Insert: { chat_key: string; title: string | null }; Update: { title?: string }; Relationships: [] };
       messages: {
         Row: Message;
@@ -92,6 +100,72 @@ export type Database = {
     };
   };
 };
+
+const savedInventoryResult = z.object({
+  status: z.literal("inventory"),
+  checkedOn: z.string(),
+  rows: z.array(z.object({
+    product: z.string(),
+    stock: z.number().nullable(),
+    days: z.number().nullable(),
+    delivery: z.string().nullable(),
+    shortage: z.number().nullable(),
+    status: z.string(),
+  })).max(inventoryProductLimit),
+  control: z.string(),
+});
+
+function readStoredInventoryResult(value: string | null): InventoryRun["result"] {
+  if (value === null) return null;
+  try {
+    const result = savedInventoryResult.safeParse(JSON.parse(value));
+    return result.success ? result.data : value;
+  } catch {
+    return value;
+  }
+}
+
+export async function saveInventoryRun(db: UserDatabase, input: string, result: InventoryMissionResult) {
+  const { data, error, status } = await db.from("mission_runs")
+    .insert({ mission: inventoryMissionId, input, result: JSON.stringify(result) })
+    .select("created_at").single();
+  if (error) {
+    logDatabaseError("save_inventory_run", status, error);
+    throw new Error("Nie udało się zapisać wykonania misji.");
+  }
+  return new Date(data.created_at).toISOString();
+}
+
+export async function listInventoryRuns(db: UserDatabase, userId: string): Promise<InventoryRun[]> {
+  const { data, error, status } = await db.from("mission_runs")
+    .select("id::text, created_at, input, result")
+    .eq("mission", inventoryMissionId)
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(5);
+  if (error) {
+    logDatabaseError("list_inventory_runs", status, error);
+    throw new Error("Nie udało się odczytać wykonań misji.");
+  }
+  return data.map(({ id, created_at, input, result }) => ({
+    id, createdAt: new Date(created_at).toISOString(), input, result: readStoredInventoryResult(result),
+  }));
+}
+
+export async function deleteInventoryRun(db: UserDatabase, userId: string, id: string) {
+  const { data, error, status } = await db.from("mission_runs")
+    .delete()
+    .eq("id", id)
+    .eq("mission", inventoryMissionId)
+    .eq("user_id", userId)
+    .select("id::text").maybeSingle();
+  if (error) {
+    logDatabaseError("delete_inventory_run", status, error);
+    throw new Error("Nie udało się usunąć wykonania misji.");
+  }
+  return data !== null;
+}
 
 export async function loadKnowledgeDocumentOpenings(db: UserDatabase, signal: AbortSignal) {
   const documents: { id: string; title: string; opening: string }[] = [];

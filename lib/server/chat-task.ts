@@ -2,6 +2,7 @@ import type { ToolSet } from "ai";
 import { type ChatToolName } from "../chat.ts";
 import { ImageGenerationError } from "./image-errors.ts";
 
+export const defaultChatStepLimit = 10;
 export const chatTimeoutMs = 60_000;
 export const toolTimeoutMs = 10_000;
 export const sourceTimeoutMessage = "źródło nie odpowiada";

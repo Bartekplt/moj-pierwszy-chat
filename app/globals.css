@@ -531,6 +531,68 @@ button.prompt-suggestion {
 .history-delete { padding: 6px; }
 .history-delete button:enabled { color: var(--error-ink); }
 
+.triage-workspace { width: min(100%, 780px); }
+.triage-form label { font-weight: 650; }
+.triage-form .status { margin-block: 4px 10px; }
+.triage-form textarea { min-height: 16rem; }
+.triage-form .analysis-actions { margin-top: 12px; }
+.triage-summary { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 0; }
+.triage-summary div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.triage-summary dt { text-transform: capitalize; }
+.triage-summary dd { margin: 0; font-weight: 700; }
+.triage-sources { display: grid; gap: 4px; padding: 0; list-style: none; color: var(--muted); }
+
+.missions-workspace { width: min(100%, 780px); }
+.mission-panel > h2 { margin: 0 0 18px; font-size: 1.25rem; }
+.mission-form { display: grid; gap: 8px; }
+.mission-form label { font-weight: 650; }
+.mission-options { display: grid; gap: 8px; min-width: 0; margin: 0 0 10px; padding: 0; border: 0; }
+.mission-options legend { margin-bottom: 8px; padding: 0; font-weight: 650; }
+.mission-form .mission-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.mission-option:has(input:checked) { border-color: var(--accent-line); background: var(--accent-soft); }
+.mission-option input { width: auto; margin: 4px 0 0; padding: 0; accent-color: var(--accent); }
+.mission-option span span { display: block; margin-top: 3px; color: var(--muted); }
+.mission-contract { margin: 6px 0 0 24px; }
+.mission-contract summary { color: var(--accent-ink); cursor: pointer; }
+.mission-contract dl { display: grid; gap: 4px; margin: 10px 0 0; }
+.mission-contract dt { font-weight: 650; }
+.mission-contract dd { margin: 0 0 6px; color: var(--muted); }
+.mission-field { display: grid; gap: 5px; }
+.mission-report section + section, .mission-recommendation { margin-top: 20px; }
+.mission-field small { font-weight: 400; }
+.mission-table { overflow-x: auto; }
+.mission-table table { width: 100%; min-width: 34rem; border-collapse: collapse; text-align: left; }
+.mission-table th, .mission-table td { width: 25%; padding: 10px 12px; border: 1px solid var(--line); vertical-align: top; }
+.mission-table th { background: var(--surface-soft); }
+.mission-inventory-table tr > :is(th, td) { width: auto; }
+.mission-recommendation p { margin: 4px 0 0; }
+
+.mission-form button { justify-self: start; margin-top: 6px; }
+.mission-summary { white-space: pre-line; }
+.mission-sources { display: grid; gap: 6px; margin-bottom: 0; padding-inline-start: 1.25rem; }
+.mission-sources a, .mission-report a { color: var(--accent-ink); }
+.mission-completed { margin: 10px 0 0; font-size: .875rem; }
+.mission-history { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.mission-history summary { padding: 8px 0; color: var(--accent-ink); cursor: pointer; }
+.mission-history-delete:enabled { color: var(--error-ink); }
+
 .profile-workspace { width: min(100%, 780px); }
 .profile-panel { display: grid; gap: 12px; }
 .profile-panel h2 { margin: 12px 0 0; font-size: 1.15rem; }

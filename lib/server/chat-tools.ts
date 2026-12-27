@@ -47,28 +47,32 @@ export const czas = tool({
   },
 });
 
+const calculatorInput = z.strictObject({
+  operacja: z.enum(["dodaj", "odejmij", "pomnoz", "podziel"]),
+  a: z.number().describe("Pierwsza liczba"),
+  b: z.number().describe("Druga liczba"),
+});
+
+export function calculate({ operacja, a, b }: z.infer<typeof calculatorInput>) {
+  let wynik: number;
+  switch (operacja) {
+    case "dodaj": wynik = a + b; break;
+    case "odejmij": wynik = a - b; break;
+    case "pomnoz": wynik = a * b; break;
+    case "podziel":
+      if (b === 0) return toolFailure("Nie można dzielić przez zero.");
+      wynik = a / b;
+      break;
+  }
+  if (!Number.isFinite(wynik)) return toolFailure("Wynik wykracza poza zakres kalkulatora.");
+  return toolResult({ wynik });
+}
+
 export const kalkulator = tool({
   description: "Wykonuje dodawanie, odejmowanie, mnożenie lub dzielenie dwóch liczb. " +
     "Użyj do obliczeń arytmetycznych. Liczby przekaż osobno, zgodnie z kolejnością działania.",
-  inputSchema: z.strictObject({
-    operacja: z.enum(["dodaj", "odejmij", "pomnoz", "podziel"]),
-    a: z.number().describe("Pierwsza liczba"),
-    b: z.number().describe("Druga liczba"),
-  }),
-  execute: async ({ operacja, a, b }) => {
-    let wynik: number;
-    switch (operacja) {
-      case "dodaj": wynik = a + b; break;
-      case "odejmij": wynik = a - b; break;
-      case "pomnoz": wynik = a * b; break;
-      case "podziel":
-        if (b === 0) return toolFailure("Nie można dzielić przez zero.");
-        wynik = a / b;
-        break;
-    }
-    if (!Number.isFinite(wynik)) return toolFailure("Wynik wykracza poza zakres kalkulatora.");
-    return toolResult({ wynik });
-  },
+  inputSchema: calculatorInput,
+  execute: async (input) => calculate(input),
 });
 
 export function createDiagnosticsTool(model: string, getToolNames: () => string[], limitKrokow: number) {
