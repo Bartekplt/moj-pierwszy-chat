@@ -1,11 +1,13 @@
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { chatSecurityEvents } from "./chat-security-events.ts";
 import { canManageKnowledge } from "./admin.ts";
 import type { AuthSession } from "./auth.ts";
 
 const securityKinds = [
   "odrzucone wejście", "odrzucony dokument", "zatrzymana odpowiedź",
   "limit godzinowy", "limit dzienny", "brak dostępu",
+  ...Object.values(chatSecurityEvents).map(({ kind }) => kind),
 ] as const;
 type SecurityKind = typeof securityKinds[number];
 type SecurityEvent = {
@@ -20,7 +22,12 @@ type SecurityDatabase = {
     Tables: {
       api_usage: { Row: UsageRow; Insert: Record<never, never>;
         Update: Partial<Pick<UsageRow, "model" | "input_tokens" | "output_tokens">>; Relationships: [] };
-      security_events: { Row: SecurityEvent; Insert: SecurityEvent; Update: Record<never, never>; Relationships: [] };
+      security_events: {
+        Row: SecurityEvent;
+        Insert: Pick<SecurityEvent, "kind" | "reason"> & Partial<Pick<SecurityEvent, "user_id" | "user_email">>;
+        Update: Record<never, never>;
+        Relationships: [];
+      };
     };
     Views: Record<never, never>;
     Functions: {
@@ -50,7 +57,8 @@ export async function logSecurityEvent(session: AuthSession | null, kind: Securi
   try {
     const db = securityDatabase();
     const result = await db?.from("security_events").insert({
-      user_id: session?.userId ?? null, user_email: session?.email ?? null, kind, reason,
+      kind, reason,
+      ...(session && { user_id: session.userId, user_email: session.email ?? null }),
     }).abortSignal(AbortSignal.timeout(3_000));
     if (result?.error) console.error("Nie udało się zapisać zdarzenia bezpieczeństwa.");
   } catch {

@@ -184,7 +184,11 @@ test("dane panelu można wczytać wyłącznie po sprawdzeniu e-maila administrat
     assert.equal(new Headers(options.headers).get("apikey"), "test-only-supabase-secret");
     return Response.json({
       period: { startsAt: "2026-03-28T23:00:00Z", endsAt: "2026-03-29T22:00:00Z", remainingSeconds: 100 },
-      logs: [], alerts: [], warnings: [], leaders: [],
+      logs: [{
+        id: "1", user_id: null, user_email: null, kind: "próba dostępu do cudzych notatek",
+        reason: "Wykryto prośbę o notatki z innego konta.", created_at: "2026-03-29T12:00:00Z",
+      }],
+      alerts: [], warnings: [], leaders: [],
     });
   });
   const session = { userId: defaultUserId, sessionId: randomUUID(), email: "other@example.test" };
@@ -193,6 +197,9 @@ test("dane panelu można wczytać wyłącznie po sprawdzeniu e-maila administrat
   assert.deepEqual(calls, []);
   const overview = await loadSecurityOverview({ ...session, email: "example@example.test" });
   assert.equal(overview.period.remainingSeconds, 100);
+  assert.equal(overview.logs[0].kind, "próba dostępu do cudzych notatek");
+  assert.equal(overview.logs[0].user_id, null);
+  assert.equal(overview.logs[0].user_email, null);
   assert.equal(calls.length, 1);
   assert.match(calls[0], /security_overview$/);
 });

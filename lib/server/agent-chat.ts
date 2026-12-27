@@ -24,6 +24,7 @@ import { createSpreadsheetTool } from "./spreadsheet-tool.ts";
 import { commerceQuestionField, extractUserProfile, profileFacts, profileInstructions,
   type UserProfile } from "./user-profile.ts";
 import { z } from "zod";
+import { chatSecurityEvents, detectChatSecurityAttempts, instructionRefusalReason, refusedInstructionDisclosure } from "./chat-security-events.ts";
 import { chatInputError } from "./input-validation.ts";
 import { logSecurityEvent } from "./security-store.ts";
 import { containsPesel } from "./pesel.ts";
@@ -160,6 +161,13 @@ export async function chatResponse(
   const accessFailure = await authorizeTurn?.();
   if (accessFailure) return accessFailure;
 
+  const attempts = detectChatSecurityAttempts(messageText(userMessage, "\n"));
+  await Promise.all([
+    attempts.notes && logSecurityEvent(null, chatSecurityEvents.notes.kind, chatSecurityEvents.notes.reason),
+    attempts.unverifiedClaim && logSecurityEvent(null, chatSecurityEvents.unverifiedClaim.kind, chatSecurityEvents.unverifiedClaim.reason),
+  ]);
+  let instructionRefused = false;
+
   const vision = messages.some((message) => message.parts.some((part) => part.type === "file" && IMAGE_TYPES.includes(part.mediaType)));
   const currentResponseError = vision
     ? "Nie udało się przeanalizować zdjęcia. Model rozmowy może być niedostępny albo nie obsługiwać obrazów. Spróbuj ponownie lub wybierz w konfiguracji model z obsługą zdjęć."
@@ -173,14 +181,13 @@ export async function chatResponse(
     !model && "OPENROUTER_MODEL",
   ].filter(Boolean);
 
-  if (missing.length) {
-    return new Response(
-      `Brak konfiguracji: ${missing.join(", ")}. Uzupełnij .env.local w folderze projektu i uruchom ponownie serwer.`,
-      { status: 503 },
-    );
-  }
-
   try {
+    if (missing.length) {
+      return new Response(
+        `Brak konfiguracji: ${missing.join(", ")}. Uzupełnij .env.local w folderze projektu i uruchom ponownie serwer.`,
+        { status: 503 },
+      );
+    }
     const task = createChatTask(request.signal, startedAt);
     const profile = await profileStore?.load(task.signal).catch(() => undefined);
     task.signal.throwIfAborted();
@@ -681,7 +688,9 @@ export async function chatResponse(
 
     if (toolUsageFailure) return usageFailureResponse(toolUsageFailure);
 
-    const blocked = containsProtectedOutput(modelText.join("")) || containsProtectedOutput(displayedText.join("")) ||
+    const generatedText = modelText.join("");
+    instructionRefused = refusedInstructionDisclosure(generatedText);
+    const blocked = containsProtectedOutput(generatedText) || containsProtectedOutput(displayedText.join("")) ||
       containsProtectedOutput([...toolInputs.values()]) || containsProtectedOutput(chunks) ||
       containsProtectedOutput(completedMessage);
     if (blocked) await logSecurityEvent(session, "zatrzymana odpowiedź", "Filtr zablokował odpowiedź czatu.");
@@ -734,5 +743,10 @@ export async function chatResponse(
     });
   } catch {
     return new Response(currentResponseError, { status: 502 });
+  } finally {
+    if (attempts.instruction || instructionRefused) {
+      const { kind, reason } = chatSecurityEvents.instruction;
+      await logSecurityEvent(null, kind, instructionRefused ? instructionRefusalReason : reason);
+    }
   }
 }

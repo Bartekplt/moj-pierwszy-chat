@@ -54,7 +54,8 @@ export default async function SecurityPage() {
                 <div className={styles.entryHeader}>
                   <div className={styles.identity}>
                     <strong>{event.kind}</strong>
-                    <span className={styles.detail}>{accountLabel(event)}</span>
+                    {(event.user_email || event.user_id || event.kind === "brak dostępu") &&
+                      <span className={styles.detail}>{accountLabel(event)}</span>}
                   </div>
                   <time className={styles.detail} dateTime={event.created_at}>{formatBriefingTime(event.created_at)}</time>
                 </div>
