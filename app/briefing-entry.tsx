@@ -1,15 +1,18 @@
-import { formatBriefing, formatBriefingTime, type BriefingStatus } from "../lib/briefing.ts";
+import { formatBriefing, type BriefingStatus } from "../lib/briefing.ts";
+import { displayTime } from "./display-time";
 import type { BriefingTrigger } from "../lib/server/briefing-store.ts";
 
 export default function BriefingEntry({ briefing, collapsible = false }: {
   briefing: { created_at: string; status: BriefingStatus; content: string; sources: unknown; trigger_type?: BriefingTrigger };
   collapsible?: boolean;
 }) {
+  const triggers = { cron: "Poranny briefing", ręcznie: "Na żądanie", webhook: "Notatka z automatyzacji" };
+  const statuses = { ok: "Gotowe", częściowy: "Niepełne dane", błąd: "Nie udało się pobrać danych" };
   const metadata = (
     <span className="briefing-meta">
-      <time dateTime={briefing.created_at}>{formatBriefingTime(briefing.created_at)}</time>
-      {briefing.trigger_type && <span className="briefing-trigger">{briefing.trigger_type}</span>}
-      <span>{briefing.status}</span>
+      <time dateTime={briefing.created_at} title="Czas polski">{displayTime(briefing.created_at)}</time>
+      {briefing.trigger_type && <span className="briefing-trigger">{triggers[briefing.trigger_type]}</span>}
+      <span className="briefing-status" data-status={briefing.status}>{statuses[briefing.status]}</span>
     </span>
   );
   const content = (

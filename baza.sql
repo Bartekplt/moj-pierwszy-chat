@@ -220,3 +220,168 @@ as $$
 $$;
 revoke all on function public.security_overview(integer) from public, anon, authenticated;
 grant execute on function public.security_overview(integer) to service_role;
+
+-- Panel administratora. Sama data zapisanej analizy, bez danych produktów i właściciela.
+do $$
+begin
+  if to_regclass('public.mission_runs') is not null then
+    alter table public.mission_runs
+      add column if not exists inventory_result_at timestamptz
+      generated always as (
+        case when mission = 'uzupelnienie-zapasow' and btrim(result) <> ''
+             then created_at end
+      ) stored;
+    grant select (inventory_result_at) on public.mission_runs to service_role;
+    notify pgrst, 'reload schema';
+  end if;
+end;
+$$;
+
+-- Boguś · Bezpieczna premiera. Uruchom po podstawowym baza.sql.
+-- Rezerwacje są oddzielone od faktycznego użycia pokazywanego w statystykach.
+alter table public.api_usage add column if not exists reserved_tokens integer not null default 0
+  check (reserved_tokens >= 0);
+
+-- Tylko liczniki. Nie przechowujemy tu danych klientów ani treści zleceń.
+create table if not exists public.provider_daily_budget (
+  local_day date primary key,
+  calls integer not null default 0,
+  images integer not null default 0,
+  webhooks integer not null default 0,
+  briefings integer not null default 0
+);
+alter table public.provider_daily_budget enable row level security;
+revoke all on table public.provider_daily_budget from public, anon, authenticated;
+grant select, insert, update on table public.provider_daily_budget to service_role;
+
+-- Ostatnia kontrola przed każdym żądaniem do dostawcy, także kolejnym krokiem czatu.
+create or replace function public.reserve_provider_budget(
+  p_usage_id bigint, p_user_id uuid, p_tokens integer, p_daily_limit integer,
+  p_kind text, p_project_limit integer, p_kind_limit integer
+)
+returns jsonb
+language plpgsql
+volatile
+security invoker
+set search_path = ''
+as $$
+declare
+  checked_at timestamptz;
+  today date;
+  starts_at timestamptz;
+  ends_at timestamptz;
+  daily public.provider_daily_budget%rowtype;
+  entry public.api_usage%rowtype;
+  committed bigint;
+  denial text;
+  automatic boolean := p_kind in ('webhook', 'briefing');
+begin
+  if p_kind is null or p_kind not in ('model', 'image', 'briefing', 'webhook')
+     or coalesce(p_tokens,0) < 1 or coalesce(p_project_limit,0) < 1 or coalesce(p_kind_limit,0) < 1
+     or (automatic and (p_user_id is not null or p_usage_id is not null))
+     or (not automatic and (p_user_id is null or p_usage_id is null or coalesce(p_daily_limit,0) < 1)) then
+    raise exception 'Invalid budget request';
+  end if;
+
+  if not automatic then
+    -- Identyczna blokada jak w reserve_metered_api_usage. Jeden porządek blokad.
+    perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('api_usage:' || p_user_id::text, 0));
+    select * into strict entry from public.api_usage
+      where id = p_usage_id and user_id = p_user_id for update;
+    if entry.input_tokens <> 0 or entry.output_tokens <> 0 or entry.endpoint like 'no-model:%'
+       or entry.endpoint = 'missions-inventory' or (entry.endpoint = 'image') <> (p_kind = 'image') then
+      raise exception 'Invalid usage entry';
+    end if;
+  end if;
+
+  checked_at := pg_catalog.clock_timestamp();
+  today := (checked_at at time zone 'Europe/Warsaw')::date;
+  starts_at := today::timestamp at time zone 'Europe/Warsaw';
+  ends_at := (today + 1)::timestamp at time zone 'Europe/Warsaw';
+  if not automatic then
+    if entry.created_at < starts_at or entry.created_at >= ends_at then
+      return jsonb_build_object('granted', false, 'reason', 'day_changed', 'retryAfter', 1);
+    end if;
+    -- Przy przerwaniu po jednym z kroków nie liczymy pomiaru i rezerwacji dwa razy.
+    select coalesce(sum(greatest(reserved_tokens::bigint, input_tokens::bigint + output_tokens)), 0)
+      into committed from public.api_usage
+      where user_id = p_user_id and created_at >= starts_at and created_at < ends_at;
+    if committed + p_tokens > p_daily_limit then
+      if not exists (
+        select 1 from public.security_events where user_id = p_user_id and kind = 'limit dzienny'
+          and created_at > checked_at - interval '10 minutes'
+      ) then
+        insert into public.security_events (created_at, user_id, user_email, kind, reason)
+          values (checked_at, p_user_id, entry.user_email, 'limit dzienny', 'Brak wolnego budżetu na kolejny krok.');
+      end if;
+      denial := 'account';
+    end if;
+  end if;
+
+  if denial is null then
+    insert into public.provider_daily_budget(local_day) values (today) on conflict do nothing;
+    select * into strict daily from public.provider_daily_budget where local_day = today for update;
+    if pg_catalog.clock_timestamp() >= ends_at then
+      return jsonb_build_object('granted', false, 'reason', 'day_changed', 'retryAfter', 1);
+    end if;
+    if daily.calls >= p_project_limit or
+       (case p_kind when 'image' then daily.images when 'webhook' then daily.webhooks
+         when 'briefing' then daily.briefings else daily.calls end) >= p_kind_limit then
+      denial := 'project';
+    end if;
+  end if;
+  if denial is not null then
+    return jsonb_build_object('granted', false, 'reason', denial,
+      'retryAfter', greatest(1, ceil(extract(epoch from (ends_at - checked_at)))::integer));
+  end if;
+
+  if not automatic then
+    update public.api_usage set reserved_tokens = reserved_tokens + p_tokens
+      where id = p_usage_id and user_id = p_user_id;
+  end if;
+  update public.provider_daily_budget set
+    calls = calls + 1, images = images + (p_kind = 'image')::integer,
+    webhooks = webhooks + (p_kind = 'webhook')::integer,
+    briefings = briefings + (p_kind = 'briefing')::integer
+    where local_day = today;
+  return jsonb_build_object('granted', true);
+end;
+$$;
+
+revoke all on function public.reserve_provider_budget(bigint,uuid,integer,integer,text,integer,integer)
+  from public, anon, authenticated;
+grant execute on function public.reserve_provider_budget(bigint,uuid,integer,integer,text,integer,integer)
+  to service_role;
+
+-- Tylko nowe wpisy. Przy pierwszym kolejnym briefingu lub zdarzeniu po 30 dniach
+-- usuwamy treść notatki. Identyfikator zostaje, aby nie powtarzać płatnej pracy.
+-- Wcześniejsze wpisy mają NULL i nie są objęte tym zadaniem.
+alter table public.briefings add column if not exists webhook_expires_at timestamptz;
+create index if not exists briefings_webhook_expiry on public.briefings (webhook_expires_at)
+  where trigger_type = 'webhook' and webhook_expires_at is not null;
+
+create or replace function public.briefing_webhook_retention()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if new.trigger_type = 'webhook' then
+    new.webhook_expires_at := pg_catalog.clock_timestamp() + interval '30 days';
+  end if;
+  if tg_op = 'UPDATE' then return new; end if;
+  update public.briefings
+    set content = 'Treść notatki usunięto po 30 dniach.', sources = null, webhook_expires_at = null
+    where trigger_type = 'webhook' and webhook_expires_at is not null
+      and webhook_expires_at <= pg_catalog.statement_timestamp();
+  return new;
+end;
+$$;
+revoke all on function public.briefing_webhook_retention() from public, anon, authenticated;
+grant execute on function public.briefing_webhook_retention() to service_role;
+drop trigger if exists briefing_webhook_retention on public.briefings;
+create trigger briefing_webhook_retention before insert or update of status on public.briefings
+  for each row execute function public.briefing_webhook_retention();
+
+notify pgrst, 'reload schema';

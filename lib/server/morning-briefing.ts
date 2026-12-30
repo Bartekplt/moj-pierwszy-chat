@@ -1,4 +1,5 @@
 import "server-only";
+import { reserveProviderBudget } from "./provider-budget.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { generateText } from "ai";
 import type { BriefingSources, BriefingStatus } from "../briefing.ts";
@@ -121,6 +122,8 @@ async function summarizeNumbers(facts: Record<string, number | null>, values: nu
 
   const minSentences = values.length >= 4 ? 4 : 1;
   const maxSentences = values.length >= 4 ? 5 : values.length;
+  const denied = await reserveProviderBudget("briefing", Buffer.byteLength(JSON.stringify(facts)) + 1536);
+  if (denied) throw new BriefingError(denied.error, denied.status);
   const { text, finishReason } = await generateText({
     model: createOpenRouter({ apiKey }).chat(model),
     instructions: "Napisz poranne podsumowanie liczb po polsku jako zwykły tekst. " +
@@ -131,6 +134,7 @@ async function summarizeNumbers(facts: Record<string, number | null>, values: nu
     prompt: JSON.stringify(facts),
     abortSignal: signal,
     timeout: 35_000,
+    maxOutputTokens: 512,
     maxRetries: 0,
   }).catch(() => {
     throw new BriefingError("Nie udało się wygenerować podsumowania briefingu.", 502);

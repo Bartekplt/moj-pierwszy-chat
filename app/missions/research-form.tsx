@@ -3,6 +3,7 @@
 import { useState, type FormEvent } from "react";
 import { loginPath } from "../../lib/auth/return-path";
 import { researchTopicLimit, type ResearchResult } from "../../lib/research-mission";
+import { countedTextLimitError } from "../../lib/text-limit";
 
 const failure = "Nie udało się wykonać misji. Spróbuj ponownie.";
 
@@ -11,14 +12,15 @@ export default function ResearchForm() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<ResearchResult>();
+  const lengthError = countedTextLimitError(topic, researchTopicLimit);
+  const canSubmit = !pending && !lengthError && Boolean(topic.trim());
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending || !topic.trim()) return;
+    if (!canSubmit) return;
 
     setPending(true);
     setError("");
-    setResult(undefined);
     try {
       const response = await fetch("/api/missions/research", {
         method: "POST",
@@ -31,8 +33,12 @@ export default function ResearchForm() {
       }
 
       const body = await response.json();
-      if (response.ok) setResult(body);
-      else setError(typeof body?.error === "string" ? body.error : failure);
+      if (response.ok && typeof body?.summary === "string" && body.summary.trim() &&
+          Array.isArray(body.sources) && body.sources.length > 0 &&
+          body.sources.every((source: ResearchResult["sources"][number]) =>
+            typeof source?.title === "string" && typeof source.url === "string" && /^https?:\/\//i.test(source.url))) {
+        setResult(body);
+      } else setError(typeof body?.error === "string" ? body.error : failure);
     } catch {
       setError(failure);
     } finally {
@@ -42,15 +48,24 @@ export default function ResearchForm() {
 
   return (
     <section className="analysis-panel mission-panel" aria-labelledby="research-title">
-      <h2 id="research-title">Rozpoznanie tematu</h2>
+      <h2 id="research-title">Raport ze źródłami</h2>
       <form className="mission-form" onSubmit={submit}>
         <label htmlFor="research-topic">Temat do sprawdzenia</label>
-        <input id="research-topic" value={topic} onChange={(event) => setTopic(event.target.value)}
-          maxLength={researchTopicLimit} placeholder="Np. Kiedy najlepiej obserwować Perseidy?" required disabled={pending} />
-        <button type="submit" disabled={pending || !topic.trim()}>Przeszukaj internet</button>
+        <input id="research-topic" value={topic} aria-invalid={Boolean(lengthError)}
+          aria-describedby={lengthError ? "research-topic-error" : undefined}
+          placeholder="Np. Koszty dostawy mebli" required disabled={pending}
+          onChange={(event) => {
+            setTopic(event.target.value);
+            setResult(undefined);
+            setError("");
+          }} />
+        {lengthError && <small className="error" id="research-topic-error" role="alert">{lengthError}</small>}
+        <button type="submit" disabled={!canSubmit}>Przeszukaj internet</button>
       </form>
-      {pending && <p className="status" role="status">Szukam źródeł i przygotowuję podsumowanie…</p>}
-      {error && <p className="error" role="alert">{error}</p>}
+      {pending && <p className="status" role="status">
+        {result ? "Przygotowuję nowy raport. Poniżej widzisz poprzedni." : "Szukam źródeł i przygotowuję podsumowanie…"}
+      </p>}
+      {error && <p className="error" role="alert">{error}{result && " Poniżej widzisz poprzedni raport."}</p>}
       <div aria-live="polite">
         {result && (
           <section className="analysis-result" aria-labelledby="research-result">

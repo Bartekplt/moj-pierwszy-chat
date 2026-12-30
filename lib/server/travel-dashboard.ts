@@ -1,3 +1,4 @@
+import { budgetedModel } from "./model-budget.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { UsageTicket } from "./rate-limit.ts";
 import { generateText } from "ai";
@@ -87,7 +88,7 @@ async function summarize(
     try {
       const summarySignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
       const { text, finishReason } = await abortable(summarySignal, () => generateText({
-        model: createOpenRouter({ apiKey }).chat(model),
+        model: budgetedModel(createOpenRouter({ apiKey }).chat(model), ticket),
         instructions: "Napisz po polsku do dwóch krótkich zdań dla podróżnego: co spakować i na co uważać, jeśli wynikają z podanych danych. " +
           "Nie uzupełniaj braków domysłami. Nie wnioskuj o pogodzie ani dniach wolnych, jeśli ich dane mają wartość null. " +
           "Aplikacja osobno wymieni źródła bez danych. Jeśli nic nie możesz doradzić na podstawie danych, zwróć pustą odpowiedź. " +
@@ -109,6 +110,8 @@ async function summarize(
     } catch {
       signal.throwIfAborted();
     }
+  } else {
+    await ticket?.markUnused();
   }
 
   return { text: null, fromAgent: false, missingSources };
@@ -193,18 +196,26 @@ export async function loadTravelDashboard(
     }
     const cities = await Promise.all([getCity(city, 0), getCity(compareCity, 1)]);
     const [first, second] = cities;
-    const recommendation: TravelRecommendation = "blad" in first || "blad" in second
-      ? { cityIndex: null, reasons: ["Brakuje danych o jednym z miast, aby je porównać."] }
-      : first.coordinates === second.coordinates
-      ? { cityIndex: null, reasons: ["Obie nazwy wskazują to samo miasto. Wybierz inną miejscowość."] }
-      : await recommendTravelCity([first, second], date, signal, ticket);
+    let recommendation: TravelRecommendation;
+    if ("blad" in first || "blad" in second) {
+      await ticket?.markUnused();
+      recommendation = { cityIndex: null, reasons: ["Brakuje danych o jednym z miast, aby je porównać."] };
+    } else if (first.coordinates === second.coordinates) {
+      await ticket?.markUnused();
+      recommendation = { cityIndex: null, reasons: ["Obie nazwy wskazują to samo miasto. Wybierz inną miejscowość."] };
+    } else {
+      recommendation = await recommendTravelCity([first, second], date, signal, ticket);
+    }
     onEvent?.({ type: "recommendation", recommendation });
     return { cities: cities.map((result) => "blad" in result ? result
       : { destination: result.destination, ...result.cards, missingSources: result.missingSources }), recommendation };
   }
 
   const result = await loadTravelCards(city, date, signal, onEvent);
-  if ("blad" in result) return result;
+  if ("blad" in result) {
+    await ticket?.markUnused();
+    return result;
+  }
   const { destination, cards, missingSources } = result;
   const summary = await summarize(date, cards, missingSources, signal, ticket);
   onEvent?.({ type: "summary", summary });

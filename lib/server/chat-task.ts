@@ -5,6 +5,7 @@ import { ImageGenerationError } from "./image-errors.ts";
 export const defaultChatStepLimit = 10;
 export const chatTimeoutMs = 60_000;
 export const toolTimeoutMs = 10_000;
+export const imageTimeoutMs = 45_000;
 export const sourceTimeoutMessage = "źródło nie odpowiada";
 
 export class ChatToolError extends Error {}
@@ -33,7 +34,7 @@ export function createChatTask(requestSignal: AbortSignal, startedAt: number) {
   const count = () => executed.size + searches;
   const recordFailure = (name: ChatToolName, message: string) => { failure ??= { name, message }; };
 
-  function limitTools<T extends ToolSet>(tools: T): T {
+  function limitTools<T extends ToolSet>(tools: T, authorize?: (name: ChatToolName, input: unknown) => boolean): T {
     const bounded = { ...tools };
     for (const [name, definition] of Object.entries(tools)) {
       const execute = definition.execute;
@@ -44,9 +45,12 @@ export function createChatTask(requestSignal: AbortSignal, startedAt: number) {
           throw new ChatToolError("Pominięto narzędzie po zakończeniu zbierania danych.");
         }
         executed.add(options.toolCallId);
-        const toolDeadline = AbortSignal.timeout(toolTimeoutMs);
+        const toolDeadline = AbortSignal.timeout(name === "generujObraz" ? imageTimeoutMs : toolTimeoutMs);
         const executionSignal = AbortSignal.any([signal, toolDeadline, ...(options.abortSignal ? [options.abortSignal] : [])]);
         try {
+          if (authorize && !authorize(name as ChatToolName, input)) {
+            throw new ChatToolError("Ta czynność wymaga osobnego polecenia w czacie.");
+          }
           const output = await abortable(executionSignal, () => execute(input, { ...options, abortSignal: executionSignal }));
           if (output && typeof output === "object" && "blad" in output && typeof output.blad === "string") {
             recordFailure(name as ChatToolName, output.blad);

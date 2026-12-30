@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>Boguś</title>
+  <path fill="#ae4024" d="M1 10Q1 1 10 1h12q9 0 9 9v9q0 9-9 9h-8l-8 4v-5q-5-2-5-8Z"/>
+  <path fill="#fffefd" fill-rule="evenodd" d="M9 5h8c6 0 8 6.5 4 9 5 2.5 3 10-3.5 10H9Zm5 4v3.5h3a1.75 1.75 0 0 0 0-3.5Zm0 7.5V20h3.5a1.75 1.75 0 0 0 0-3.5Z"/>
+</svg>

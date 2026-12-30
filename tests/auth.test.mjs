@@ -15,7 +15,7 @@ import { GET as googleCallback } from "../app/auth/callback/route.ts";
 import { loadGoogleProfile } from "../lib/server/google-profile.ts";
 import { GET as confirm } from "../app/login/confirm/route.ts";
 import { requestSession } from "../lib/server/auth.ts";
-import { cookieForSession, defaultUserId, initializeAuth, sessionFor, mockUsageFetch } from "./supabase-auth-fixture.mjs";
+import { authUserResponse, cookieForSession, defaultUserId, initializeAuth, sessionFor, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 
 await initializeAuth();
 
@@ -54,11 +54,16 @@ test("serwer używa zweryfikowanej tożsamości i odrzuca błędne tokeny", asyn
 test("wylogowanie wymaga sesji i zgodnego pochodzenia oraz usuwa ciasteczko", async (t) => {
   const Cookie = cookieForSession();
   const foreign = { Origin: "https://obca-strona.example", Cookie };
+  const calls = t.mock.method(globalThis, "fetch", async (input, options) => {
+    assert.equal(new URL(input).pathname, "/auth/v1/user");
+    return authUserResponse(options);
+  });
   assert.equal((await logout(makeRequest("/api/logout", {}, foreign))).status, 403);
   assert.equal((await chat(makeRequest("/api/agent", {}, foreign))).status, 403);
 
-  t.mock.method(globalThis, "fetch", async (input) => {
+  calls.mock.mockImplementation(async (input, options) => {
     const url = new URL(input);
+    if (url.pathname === "/auth/v1/user") return authUserResponse(options);
     assert.equal(url.pathname, "/auth/v1/logout");
     assert.equal(url.searchParams.get("scope"), "local");
     return new Response(null, { status: 204 });

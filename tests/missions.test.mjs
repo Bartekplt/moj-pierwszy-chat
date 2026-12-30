@@ -301,6 +301,25 @@ test("Porównanie wyszukuje każdą firmę osobno i tworzy wiersze z zatwierdzon
   assert.equal((await submit()).status, 502);
 });
 
+test("zapasy nadal wymagają rezerwacji limitu, także przy pustych danych", async t => {
+  const reservations = [];
+  t.mock.method(globalThis, "fetch", mockUsageFetch(() => assert.fail("Nie oczekiwano wywołania modelu ani zapisu"), args => {
+    reservations.push(args);
+    return Response.json(reservations.length === 1 ? 0 : 90);
+  }));
+  assert.equal((await runMission(request({ inventory: "" }, inventoryMissionId))).status, 400);
+  const limited = await runMission(request({ inventory: "28.12.2026\nPlecak | 8 | 28 | 30.12.2026" }, inventoryMissionId));
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("Retry-After"), "90");
+  assert.equal(reservations.length, 2);
+  for (const row of reservations) {
+    assert.equal(row.p_user_id, defaultUserId);
+    assert.equal(row.p_endpoint, "missions-inventory");
+    assert.equal(row.p_model, null);
+    assert.ok(row.p_limit > 0 && row.p_daily_limit > 0);
+  }
+});
+
 test("Uzupełnienie zapasów zapisuje wyniki i wczytuje pięć najnowszych wykonań klientem użytkownika", async (t) => {
   const hook = registerHooks({ resolve(specifier, context, next) {
     return specifier === "server-only"

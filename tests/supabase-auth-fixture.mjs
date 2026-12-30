@@ -33,11 +33,18 @@ export function cookieForSession(options) {
   return `${cookieName}=base64-${base64(session)}`;
 }
 
+export function authUserResponse(options) {
+  const jwt = new Headers(options.headers).get("authorization").split(" ")[1];
+  const { sub, email, is_anonymous } = JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString());
+  return Response.json({ id: sub, email, is_anonymous, email_confirmed_at: "2026-01-01T00:00:00Z" });
+}
+
 export async function initializeAuth() {
   process.env.NEXT_PUBLIC_SUPABASE_URL = authUrl;
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = authKey;
   const previous = globalThis.fetch;
-  globalThis.fetch = async (input) => {
+  globalThis.fetch = async (input, options) => {
+    if (String(input) === authUrl + "/auth/v1/user") return authUserResponse(options);
     assert.equal(String(input), authUrl + "/auth/v1/.well-known/jwks.json");
     return Response.json({ keys: [fakeJwk] });
   };
@@ -48,10 +55,18 @@ export async function initializeAuth() {
   }
 }
 
-export function mockUsageFetch(fetch, usage = () => Response.json(0), audit = () => {}) {
+export function mockUsageFetch(fetch, usage = () => Response.json(0), audit = () => {}, budget = () => Response.json({ granted: true })) {
   let id = 0;
   return async (url, options) => {
     const address = new URL(url);
+    if (address.origin === authUrl && address.pathname === "/auth/v1/user") return authUserResponse(options);
+    if (address.origin === authUrl && address.pathname === "/rest/v1/rpc/reserve_provider_budget") {
+      const request = JSON.parse(options.body);
+      assert.equal(new Headers(options.headers).get("apikey"), "test-only-supabase-secret");
+      assert.ok(Number.isInteger(request.p_tokens) && request.p_tokens > 0);
+      assert.ok(request.p_usage_id && request.p_user_id);
+      return budget(request);
+    }
     if (address.origin === authUrl && address.pathname === "/rest/v1/rpc/reserve_metered_api_usage") {
       const headers = new Headers(options.headers);
       assert.equal(headers.get("apikey"), "test-only-supabase-secret");
@@ -68,7 +83,7 @@ export function mockUsageFetch(fetch, usage = () => Response.json(0), audit = ()
       const headers = new Headers(options.headers);
       assert.equal(headers.get("apikey"), "test-only-supabase-secret");
       audit(address, options.method, JSON.parse(options.body));
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: 204, headers: { "Content-Range": "*/1" } });
     }
     return fetch(url, options);
   };

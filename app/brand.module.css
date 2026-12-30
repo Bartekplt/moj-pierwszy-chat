@@ -1,0 +1,33 @@
+.palette {
+  --ink: light-dark(#29232c, #faf4ef);
+  --muted: light-dark(#605762, #cec4cc);
+  --accent: light-dark(#ae4024, #ffa587);
+  --accent-hover: light-dark(#91301a, #ffc4ad);
+  --accent-ink: light-dark(#91301a, #ffb79c);
+  --accent-soft: light-dark(#f9ebe2, #462d29);
+  --accent-line: light-dark(#e4cabb, #805344);
+  --paper: light-dark(#fcf9f6, #1d191f);
+  --surface: light-dark(#fffefd, #28232b);
+  --on-accent: light-dark(#fffefd, #341b14);
+  --surface-soft: light-dark(#f4f1f5, #342f39);
+  --canvas: light-dark(#f7f2ef, #231e25);
+  --line: light-dark(#e7dedb, #4a414b);
+  --control-line: light-dark(#988d94, #948893);
+  --peach: light-dark(#ffc9a9, #784639);
+  --parcel-side: light-dark(#e59572, #c17a60);
+  --bar: light-dark(#c46c49, #c17a60);
+  --output-bar: light-dark(#614579, #d6befc);
+  --lilac: light-dark(#e5dcf1, #40344e);
+  --shade: light-dark(#4a2e3b18, #100c1366);
+  --dots: light-dark(#71493738, #ead7e644);
+  --focus: var(--accent);
+  --disabled: light-dark(#e9e2e0, #413943);
+  --disabled-soft: var(--surface-soft);
+  --disabled-ink: var(--muted);
+  --error-bg: light-dark(#fff0ee, #48262e);
+  --error-line: light-dark(#eabdbb, #854555);
+  --error-ink: light-dark(#8a2338, #ffbbc6);
+  --shadow: 0 16px 48px -22px var(--shade), 0 4px 16px -10px var(--shade);
+  --page-glow: radial-gradient(ellipse at 92% 0%, var(--accent-soft), transparent 50%),
+    radial-gradient(ellipse at 0% 85%, var(--surface-soft), transparent 48%), var(--paper);
+}

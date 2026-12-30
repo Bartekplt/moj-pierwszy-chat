@@ -1,8 +1,9 @@
-const protectedPages = new Set(["/", "/history", "/profile", "/dashboard", "/upload", "/missions", "/misje", "/email-triage", "/briefing", "/briefings"]);
+const protectedPages = new Set(["/", "/history", "/statystyki", "/profile", "/dashboard", "/upload", "/missions", "/misje", "/email-triage", "/briefing", "/briefings"]);
 const internalOrigin = "https://app.invalid";
+const adminPages = new Set(["/admin/dashboard", "/admin/users", "/admin/security"]);
 
 export function isProtectedPage(pathname: string) {
-  return protectedPages.has(pathname);
+  return protectedPages.has(pathname) || adminPages.has(pathname);
 }
 
 export function safeReturnPath(value: unknown): string {

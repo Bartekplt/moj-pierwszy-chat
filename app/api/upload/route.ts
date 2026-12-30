@@ -1,5 +1,6 @@
 import { logSecurityEvent } from "../../../lib/server/security-store.ts";
 import { canManageKnowledge } from "../../../lib/server/admin.ts";
+import { hasPrivateDocumentData } from "../../../lib/server/customer-data.ts";
 import { blockedDocument, containsDocumentInstructions } from "../../../lib/server/input-validation.ts";
 import { getEmbeddingModelId } from "../../../lib/model.ts";
 import { z } from "zod";
@@ -8,7 +9,7 @@ import {
   type KnowledgeUploadEvent, type KnowledgeUploadStage,
 } from "../../../lib/knowledge-base.ts";
 import { requestUser } from "../../../lib/server/auth.ts";
-import { reserveUsage, usageFailureResponse, usageMeter, UsageDenied } from "../../../lib/server/rate-limit.ts";
+import { withoutModel, reserveUsage, usageFailureResponse, usageMeter, UsageDenied } from "../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 
 export const maxDuration = 120;
@@ -20,11 +21,11 @@ const inputSchema = z.object({
   replaceIds: z.array(z.string().refine(isKnowledgeDocumentId)).optional(),
 });
 const headers = { "Cache-Control": "no-store" };
-const setupError = "Podmiana wymaga aktualizacji bazy wiedzy w Supabase. Skontaktuj się z administratorem.";
+const setupError = "Aby zastąpić dokument, poproś administratora o aktualizację bazy wiedzy.";
 
 const stageErrors: Record<KnowledgeUploadStage, string> = {
   split: "Sprawdź, czy treść zawiera tekst, i spróbuj ponownie.",
-  embed: "Nie udało się utworzyć embeddingów dla wszystkich fragmentów. Dokument nie został dodany. Spróbuj ponownie za chwilę.",
+  embed: "Nie udało się przygotować dokumentu do wyszukiwania. Nie został zapisany. Spróbuj ponownie za chwilę.",
   save: "Nie udało się potwierdzić zapisu. Sprawdź listę dokumentów przed ponowieniem importu.",
 };
 
@@ -49,18 +50,22 @@ export async function POST(request: Request) {
   const parsed = inputSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
     await logSecurityEvent(auth.session, "odrzucony dokument", "Nieprawidłowy formularz dokumentu.");
-    return json({ error: "Podaj tytuł i treść dokumentu." }, 400);
+    return withoutModel(ticket, json({ error: "Podaj tytuł i treść dokumentu." }, 400));
   }
 
   const { title, content, chunkingMode, replaceIds = [] } = parsed.data;
   const error = knowledgeInputError(title, content);
   if (error) {
     await logSecurityEvent(auth.session, "odrzucony dokument", "Brak wymaganej treści lub przekroczony limit długości dokumentu.");
-    return json({ error }, 422);
+    return withoutModel(ticket, json({ error }, 422));
+  }
+  if (hasPrivateDocumentData(title) || hasPrivateDocumentData(content)) {
+    await logSecurityEvent(auth.session, "odrzucony dokument", "Filtr zatrzymał dokument z danymi osobowymi.");
+    return withoutModel(ticket, json({ error: "Usuń numer PESEL lub dane kontaktowe klienta z tytułu i treści dokumentu. Spróbuj ponownie." }, 422));
   }
   if (containsDocumentInstructions(title) || containsDocumentInstructions(content)) {
     await logSecurityEvent(auth.session, "odrzucony dokument", "Wykryto polecenia skierowane do asystenta.");
-    return json({ error: blockedDocument }, 422);
+    return withoutModel(ticket, json({ error: blockedDocument }, 422));
   }
 
   const { client } = auth;
@@ -74,20 +79,21 @@ export async function POST(request: Request) {
     db = await import("../../../lib/supabase.ts");
     const currentIds = await db.findKnowledgeDocumentIds(client, trimmedTitle, signal);
     hasStaging = await db.hasKnowledgeUploadStorage(client, signal);
-    if (!hasStaging && (currentIds.length > 0 || replaceIds.length > 0)) return json({ error: setupError }, 503);
+    if (!hasStaging && (currentIds.length > 0 || replaceIds.length > 0)) return withoutModel(ticket, json({ error: setupError }, 503));
     const confirmedIds = new Set(replaceIds);
     if (currentIds.length !== confirmedIds.size || currentIds.some((id) => !confirmedIds.has(id))) {
-      return json({ type: "confirm", replaceIds: currentIds }, 409);
+      return withoutModel(ticket, json({ type: "confirm", replaceIds: currentIds }, 409));
     }
   } catch {
-    return json({ error: "Nie udało się sprawdzić poprzedniej wersji dokumentu. Sprawdź połączenie i spróbuj ponownie." }, 503);
+    return withoutModel(ticket, json({ error: "Nie udało się sprawdzić poprzedniej wersji dokumentu. Sprawdź połączenie i spróbuj ponownie." }, 503));
   }
 
   const meter = usageMeter(auth.session, { endpoint: "knowledge-upload", ticket });
 
-  async function importDocument(progress: (stage: KnowledgeUploadStage) => void): Promise<KnowledgeUploadEvent> {
+  const importDocument = async (progress: (stage: KnowledgeUploadStage) => void): Promise<KnowledgeUploadEvent> => {
     let stage: KnowledgeUploadStage = "split";
     let failureMessage: string | undefined;
+    let embeddingStarted = false;
     try {
       progress(stage);
       const chunks = splitKnowledgeContent(content, chunkingMode);
@@ -96,9 +102,10 @@ export async function POST(request: Request) {
       progress(stage);
       const { createKnowledgeEmbedder } = await import("../../../lib/server/knowledge-embeddings.ts");
       const embed = createKnowledgeEmbedder(signal, meter, "knowledge-upload");
+      embeddingStarted = true;
       const embeddings = await embed(chunks);
-      failureMessage = "Nie udało się uzupełnić embeddingów wcześniejszych fragmentów. Dokument nie został dodany. Spróbuj ponownie.";
-      await db.fillMissingKnowledgeEmbeddings(client, embed, signal);
+      failureMessage = "Nie udało się przygotować wcześniejszych materiałów do wyszukiwania. Nowy dokument nie został dodany. Spróbuj ponownie.";
+      await db.fillMissingKnowledgeEmbeddings(client, embed, signal, text => !hasPrivateDocumentData(text));
 
       stage = "save";
       failureMessage = undefined;
@@ -112,13 +119,14 @@ export async function POST(request: Request) {
       }
       return { type: "saved", title: trimmedTitle, chunkCount: chunks.length };
     } catch (error) {
+      if (!embeddingStarted) await ticket.markUnused();
       if (error instanceof UsageDenied) return { type: "error", stage, message: error.message };
       const message = error instanceof Error && error.name === "KnowledgeUploadSetupError"
-        ? "Zapis wymaga aktualizacji bazy wiedzy w Supabase. Skontaktuj się z administratorem."
+        ? "Aby zapisać dokument, poproś administratora o aktualizację bazy wiedzy."
         : failureMessage ?? stageErrors[stage];
       return { type: "error", stage, message };
     }
-  }
+  };
 
   if (request.headers.get("accept") !== knowledgeUploadStreamType) {
     const result = await importDocument(() => {});
@@ -167,7 +175,7 @@ export async function DELETE(request: Request) {
     return json({ error: "Tej wersji dokumentu nie ma już w bazie. Odśwież listę." }, 404);
   } catch (error) {
     const message = error instanceof Error && error.name === "KnowledgeUploadSetupError"
-      ? "Usuwanie wymaga aktualizacji bazy wiedzy w Supabase. Skontaktuj się z administratorem."
+      ? "Aby usunąć dokument, poproś administratora o aktualizację bazy wiedzy."
       : "Nie udało się potwierdzić usunięcia. Sprawdź listę dokumentów przed ponowieniem.";
     return json({ error: message }, 503);
   }

@@ -1,19 +1,32 @@
 import { z } from "zod";
 
-const eventText = z.string().refine((value) => value.trim().length > 0);
+export const complaintEventType = "nowa_reklamacja";
+const identifier = z.string().max(128).regex(/^[A-Za-z0-9#][A-Za-z0-9._:/#-]*$/);
+const description = z.string().trim().min(1).max(4000);
+const customer = z.string().trim().max(200).optional();
 
-export const webhookEvent = z.object({
-  event_id: eventText,
-  type: eventText,
-  data: z.record(z.string(), z.json()),
-}).catchall(z.json());
+// z.object pomija dodatkowe pola z integracji. Dane klienta służą tylko do maskowania tekstu.
+export const webhookEvent = z.discriminatedUnion("type", [
+  z.object({
+    event_id: identifier,
+    type: z.literal(complaintEventType),
+    data: z.object({
+      klient: customer,
+      numer_zamowienia: identifier,
+      opis: description,
+      oczekiwane_rozwiazanie: description.max(1000),
+    }),
+  }),
+  z.object({
+    event_id: identifier,
+    type: z.literal("nowa_opinia"),
+    data: z.object({
+      klient: customer,
+      numer_zamowienia: identifier.optional(),
+      ocena: z.number().int().min(1).max(5),
+      tresc: description,
+    }),
+  }),
+]);
 
 export type WebhookEvent = z.infer<typeof webhookEvent>;
-
-export const complaintEventType = "nowa_reklamacja";
-
-export const complaintData = z.object({
-  numer_zamowienia: eventText,
-  opis: eventText,
-  oczekiwane_rozwiazanie: eventText,
-});

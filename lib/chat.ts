@@ -32,7 +32,10 @@ export const chatToolLabels = {
 
 export type ChatToolName = keyof typeof chatToolLabels;
 export type ChatToolStep = { step: number; tools: ChatToolName[] };
+export type MemoryDraft = { kind: "note"; text: string } | { kind: "profile"; facts: Record<string, string> };
+export type MemoryPreview = { draft: MemoryDraft; expiresAt: number; fingerprint: string };
 export type ChatMessage = UIMessage<{
+  memoryPreview?: MemoryPreview;
   retrievedAt?: string; usedTools?: ChatToolName[]; toolSteps?: ChatToolStep[];
   modelId?: string | null; vision?: boolean;
   statistics?: { steps: number; toolCalls: number; elapsedMs: number };
@@ -58,8 +61,10 @@ export function prepareAgentMessages(messages: ChatMessage[]): ChatMessage[] {
   }
   return messages.filter(({ metadata, parts }) => !metadata?.interrupted || parts.length > 0).map((message) => ({
     ...message,
-    ...(message.metadata?.knowledgeSources && { metadata: { ...message.metadata, knowledgeSources: undefined } }),
-    parts: message.parts.filter((part) => part.type !== "tool-searchKnowledge" &&
+    ...(message.metadata && { metadata: { ...message.metadata, knowledgeSources: undefined, memoryPreview: undefined } }),
+    parts: message.parts.filter((part) => part.type !== "tool-notatki" && part.type !== "tool-zapiszProfil" &&
+      !(part.type === "dynamic-tool" && ["notatki", "zapiszProfil"].includes(part.toolName)) &&
+      part.type !== "tool-searchKnowledge" &&
       !(part.type === "dynamic-tool" && part.toolName === "searchKnowledge")).map((part) => {
       if (part.type === "file" && DOCUMENT_TYPES.includes(part.mediaType) && lastDocuments.get(part.mediaType) !== message.id) {
         return { type: "text", text: `Wcześniejszy załącznik: ${part.filename ?? "dokument"}` };

@@ -1,5 +1,5 @@
 import { requestSession } from "../../../lib/server/auth.ts";
-import { reserveUsage, usageFailureResponse } from "../../../lib/server/rate-limit.ts";
+import { withoutModel, reserveUsage, usageFailureResponse } from "../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 import { loadTravelDashboard, travelInput, type TravelDashboardEvent } from "../../../lib/server/travel-dashboard.ts";
 import { travelStreamType } from "../../../lib/travel-dashboard-stream.ts";
@@ -21,7 +21,7 @@ export async function POST(request: Request) {
   const ticket = await reserveUsage(session, "dashboard", getChatModelId());
   if ("status" in ticket) return usageFailureResponse(ticket);
   const result = travelInput.safeParse(await request.json().catch(() => null));
-  if (!result.success) return json({ error: "Podaj poprawną datę i nazwę miasta. Do porównania wpisz dwa różne miasta." }, 400);
+  if (!result.success) return withoutModel(ticket, json({ error: "Podaj poprawną datę i nazwę miasta. Do porównania wpisz dwa różne miasta." }, 400));
 
   if (request.headers.get("accept") === travelStreamType) {
     const canceled = new AbortController();

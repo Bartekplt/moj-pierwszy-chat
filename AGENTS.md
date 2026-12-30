@@ -8,6 +8,12 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 <!-- END:nextjs-agent-rules -->
 
+## Boguś Design System
+
+- Każde zadanie zacznij od przeczytania `PRODUKT.md`. Przed zmianą sprawdź, czy wpłynie na to, co użytkownik widzi, czyta lub obsługuje.
+- Przy każdej takiej zmianie i ocenie interfejsu użyj skilla `$bogus-design` oraz przeczytaj `DESIGN.md`. Jeśli skilla nie ma na liście, otwórz bezpośrednio `.agents/skills/bogus-design/SKILL.md` i wykonaj jego instrukcje.
+- Przed oddaniem pracy ponownie sprawdź zakres zmian i zgodność z zasadami. Przy zadaniach bez wpływu na interfejs zachowaj dotychczasowy wygląd. Sam przegląd nie upoważnia do edycji.
+
 ## Zasady dostępu
 
 - Tabela `briefings` jest świadomym wyjątkiem. Odczyt i zapis wykonuje wyłącznie serwer z kluczem Supabase secret. Rozmowy, wiadomości i profile nadal korzystają z sesji użytkownika.

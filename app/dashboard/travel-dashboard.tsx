@@ -1,11 +1,10 @@
 "use client";
 
-import Link from "next/link";
+import WorkspaceHeader from "../workspace-header";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import ThemeSwitch from "../theme-switch";
 import type { TravelDashboardView } from "../../lib/server/travel-dashboard.ts";
 import type { TravelRecommendation } from "../../lib/server/travel-recommendation.ts";
-import { readTravelEvents, travelCardSources, travelStreamType } from "../../lib/travel-dashboard-stream.ts";
+import { hasTravelData, missingTravelSources, readTravelEvents, travelCardSources, travelDataStatus, travelStreamType } from "../../lib/travel-dashboard-stream.ts";
 
 const dateFormat = new Intl.DateTimeFormat("pl-PL", { dateStyle: "long", timeZone: "UTC" });
 const retrievalTime = new Intl.DateTimeFormat("pl-PL", {
@@ -129,23 +128,39 @@ export default function TravelDashboard({ today }: { today: string }) {
   const [results, setResults] = useState<TravelDashboardView[]>([]);
   const [recommendation, setRecommendation] = useState<TravelRecommendation>();
   const [lastQuery, setLastQuery] = useState<{ city: string; date: string; compareCity?: string }>();
-  const [loading, setLoading] = useState(false);
+  const [pending, setPending] = useState<"search" | "refresh">();
+  const loading = pending === "search";
   const [error, setError] = useState("");
   const [summaryError, setSummaryError] = useState("");
   const activeRequest = useRef<AbortController | null>(null);
 
   useEffect(() => () => activeRequest.current?.abort(), []);
 
-  async function load(query: NonNullable<typeof lastQuery>) {
+  const query = { city: city.trim(), date, ...(compare && { compareCity: compareCity.trim() }) };
+  const changed = lastQuery !== undefined && (lastQuery.city !== query.city || lastQuery.date !== query.date ||
+    lastQuery.compareCity !== query.compareCity);
+
+  async function load() {
     if (activeRequest.current) return;
     const request = new AbortController();
     activeRequest.current = request;
-    setLoading(true);
+    const keepPrevious = !changed && results.some(hasTravelData);
+    let nextResults: TravelDashboardView[] = [query.city, ...(query.compareCity ? [query.compareCity] : [])]
+      .map(name => ({ destination: { city: name, date: query.date }, cards: {} }));
+    let nextRecommendation: TravelRecommendation | undefined;
+
+    function fail(message: string) {
+      setError(keepPrevious ? message + " Poniżej widzisz poprzedni wynik." : message);
+    }
+
+    setPending(keepPrevious ? "refresh" : "search");
     setError("");
     setSummaryError("");
     setLastQuery(query);
-    setRecommendation(undefined);
-    setResults([query.city, ...(query.compareCity ? [query.compareCity] : [])].map((name) => ({ destination: { city: name, date: query.date }, cards: {} })));
+    if (!keepPrevious) {
+      setRecommendation(undefined);
+      setResults(nextResults);
+    }
     try {
       const response = await fetch("/api/dashboard", {
         method: "POST", signal: request.signal,
@@ -159,74 +174,99 @@ export default function TravelDashboard({ today }: { today: string }) {
       if (!response.ok) {
         const failure = await response.json().catch(() => null);
         const message = typeof failure?.error === "string" ? failure.error : "Nie udało się pobrać danych podróży.";
-        if (response.status === 429 || response.status === 503) {
+        if (!keepPrevious && (response.status === 429 || response.status === 503)) {
           setSummaryError(message);
           setResults([]);
-        }
-        else setError(message);
+        } else fail(message);
         return;
       }
       if (!response.body || !response.headers.get("content-type")?.startsWith(travelStreamType)) {
         throw new Error("Brak strumienia danych podróży.");
       }
+      let streamError = "";
       await readTravelEvents(response.body, (event) => {
-        if (event.type === "recommendation") setRecommendation(event.recommendation);
-        else if (event.type === "error" && event.cityIndex === undefined) setError(event.message);
-        else setResults((current) => current.map((result, index) => {
+        if (event.type === "recommendation") {
+          nextRecommendation = event.recommendation;
+          if (!keepPrevious) setRecommendation(nextRecommendation);
+          return;
+        }
+        if (event.type === "error" && event.cityIndex === undefined) {
+          streamError = event.message;
+          return;
+        }
+        nextResults = nextResults.map((result, index) => {
           if (index !== (event.cityIndex ?? 0)) return result;
           if (event.type === "destination") return { ...result, destination: event.destination };
           if (event.type === "cards") return { ...result, cards: { ...result.cards, ...event.cards } };
           if (event.type === "summary") return { ...result, summary: event.summary };
           return { ...result, error: event.message };
-        }));
+        });
+        if (!keepPrevious) setResults(nextResults);
       });
+      if (request.signal.aborted) return;
+      if (streamError) return fail(streamError);
+      if (keepPrevious) {
+        // Strumień może się urwać bez błędu, zanim dotrze podsumowanie lub rekomendacja.
+        const complete = compare ? nextRecommendation : nextResults[0].summary;
+        const lostCity = results.some((city, index) => hasTravelData(city) && !hasTravelData(nextResults[index]));
+        if (!complete || lostCity) return fail("Nie udało się odświeżyć danych. Spróbuj ponownie.");
+        setResults(nextResults);
+        setRecommendation(nextRecommendation);
+      }
     } catch {
-      if (!request.signal.aborted) setError("Nie udało się połączyć z serwerem. Spróbuj ponownie.");
+      if (!request.signal.aborted) fail("Nie udało się pobrać danych podróży. Sprawdź połączenie i spróbuj ponownie.");
     } finally {
       activeRequest.current = null;
-      if (!request.signal.aborted) setLoading(false);
+      if (!request.signal.aborted) setPending(undefined);
     }
   }
 
-  const identical = compare && city.trim().length > 0 && city.trim().toLocaleLowerCase("pl") === compareCity.trim().toLocaleLowerCase("pl");
-  const canSubmit = !loading && city.trim().length >= 2 && Boolean(date) && (!compare || (compareCity.trim().length >= 2 && !identical));
+  const identical = compare && query.city.length > 0 && query.city.toLocaleLowerCase("pl") === query.compareCity?.toLocaleLowerCase("pl");
+  const canSubmit = !pending && query.city.length >= 2 && Boolean(date) && (!compare || (compareCity.trim().length >= 2 && !identical));
+  const submitLabel = compare ? "Porównaj miasta" : "Sprawdź";
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (canSubmit) void load({ city: city.trim(), date, ...(compare && { compareCity: compareCity.trim() }) });
+    if (canSubmit) void load();
   }
 
   function changeMode(next: boolean) {
     if (next === compare) return;
     setCompare(next);
+    setLastQuery(undefined);
     setResults([]);
     setRecommendation(undefined);
     setError("");
+    setSummaryError("");
   }
 
-  const data = results[0];
-  function missingFor(data: TravelDashboardView) {
-    return data.summary?.missingSources ?? (data.destination.country && !loading
-    ? (Object.keys(travelCardSources) as (keyof typeof travelCardSources)[]).flatMap((key) => {
-      const card = data.cards[key];
-      if (key === "holidays" && card && "niepelne" in card && card.niepelne) return [`${travelCardSources.holidays} (kolejny rok)`];
-      return !card || "blad" in card ? [travelCardSources[key]] : [];
-    }) : []);
+  const hasCards = results.some(({ cards }) => Object.keys(cards).length > 0);
+  const data = changed || (error && !hasCards) ? undefined : results[0];
+  function missingFor(city: TravelDashboardView) {
+    return !loading && !city.error && city.destination.country ? missingTravelSources(city) : [];
   }
   const missingSources = data ? missingFor(data) : [];
-  const refresh = <button type="button" className="secondary" disabled={loading || !lastQuery} onClick={() => lastQuery && void load(lastQuery)}>Odśwież</button>;
+  const refresh = <button type="button" className="secondary" disabled={!canSubmit || changed}
+    aria-describedby={compare ? "travel-city-result-0 travel-city-result-1 travel-result-date" : "travel-destination travel-result-date"}
+    onClick={() => void load()}>{compare ? "Odśwież porównanie" : "Odśwież dane"}</button>;
+
+  function statusText() {
+    if (pending && changed) return "Kończę poprzednie wyszukiwanie…";
+    if (pending === "refresh") return "Odświeżam dane. Widzisz poprzedni wynik.";
+    if (loading) return "Pobieram dane podróży…";
+    if (changed) return canSubmit ? `Wybierz „${submitLabel}”, aby pobrać nowe dane.` : "";
+    return error || summaryError ? "" : travelDataStatus(results);
+  }
 
   return (
     <main className="workspace travel-workspace">
-      <nav className="travel-nav" aria-label="Nawigacja">
-        <Link href="/" className="workspace-link">← Wróć do czatu</Link>
-        <ThemeSwitch />
-      </nav>
+      <WorkspaceHeader />
+      <div className="workspace-title">
+        <div><h1>Asystent podróży</h1><p>Sprawdź pogodę, kurs waluty i zalecenia MSZ przed wyjazdem.</p></div>
+      </div>
       <header className="travel-intro">
-        <h1>Asystent podróży</h1>
-        <p>Sprawdź pogodę, kurs waluty i zalecenia MSZ przed wyjazdem.</p>
         <div className="mode-switch travel-mode" role="group" aria-label="Tryb podróży">
-          <button type="button" className={compare ? "secondary" : ""} aria-pressed={!compare} disabled={loading} onClick={() => changeMode(false)}>Jedno miasto</button>
-          <button type="button" className={compare ? "" : "secondary"} aria-pressed={compare} disabled={loading} onClick={() => changeMode(true)}>Porównaj</button>
+          <button type="button" className={compare ? "secondary" : ""} aria-pressed={!compare} disabled={Boolean(pending)} onClick={() => changeMode(false)}>Jedno miasto</button>
+          <button type="button" className={compare ? "" : "secondary"} aria-pressed={compare} disabled={Boolean(pending)} onClick={() => changeMode(true)}>Porównaj</button>
         </div>
         <form className={`travel-form${compare ? " travel-form-compare" : ""}`} onSubmit={submit}>
           <div>
@@ -244,13 +284,13 @@ export default function TravelDashboard({ today }: { today: string }) {
             <input id="travel-date" type="date" value={date} onChange={(event) => setDate(event.target.value)}
               min="1900-01-01" max="2100-12-31" required />
           </div>
-          <button type="submit" disabled={!canSubmit}>{compare ? "Porównaj miasta" : "Sprawdź"}</button>
+          <button type="submit" disabled={!canSubmit}>{submitLabel}</button>
         </form>
         {identical && <p role="status">Wpisz dwa różne miasta.</p>}
       </header>
-      <p className="status travel-status" role="status">{loading ? "Pobieram dane podróży…" : data && !error ? "Dane podróży są gotowe." : ""}</p>
-      {error && <p className="error" role="alert">{error}</p>}
-      {summaryError && <aside className="travel-summary" aria-live="polite">
+      <p className="status travel-status" role="status">{statusText()}</p>
+      {!changed && error && <p className="error" role="alert">{error}</p>}
+      {!changed && summaryError && <aside className="travel-summary" aria-live="polite">
         <h2>{compare ? "Rekomendacja" : "Podsumowanie"}</h2>
         <p role="alert">{summaryError}</p>
       </aside>}
@@ -260,7 +300,7 @@ export default function TravelDashboard({ today }: { today: string }) {
             <h2 id="travel-destination">{data.destination.city}</h2>
             <p>{data.destination.country && <>{[data.destination.region, data.destination.country]
               .filter((name, index, values) => name && values.indexOf(name) === index).join(", ")}{" · "}</>}
-              <time dateTime={data.destination.date}>{formatDate(data.destination.date)}</time>
+              <time id="travel-result-date" dateTime={data.destination.date}>{formatDate(data.destination.date)}</time>
             </p>
           </div>
           {refresh}
@@ -276,7 +316,7 @@ export default function TravelDashboard({ today }: { today: string }) {
         <header className="travel-destination">
           <div>
             <h2 id="travel-compare-heading">Porównanie miast</h2>
-            <p><time dateTime={data.destination.date}>{formatDate(data.destination.date)}</time></p>
+            <p><time id="travel-result-date" dateTime={data.destination.date}>{formatDate(data.destination.date)}</time></p>
           </div>
           {refresh}
         </header>
@@ -288,11 +328,11 @@ export default function TravelDashboard({ today }: { today: string }) {
                 {destination.country && <p>{destination.country}{destination.region && destination.region !== destination.city ? ` · ${destination.region}` : ""}</p>}
                 {error && <p className="travel-card-error" role="alert">{error}</p>}
               </header>
-              <TravelCards cards={cards} loading={loading && !error} />
+              {!error && <TravelCards cards={cards} loading={loading} />}
             </section>
           ))}
         </div>
-        <aside className="travel-summary" aria-live="polite">
+        {results.some((city) => !city.error) && <aside className="travel-summary" aria-live="polite">
           <h3>Rekomendacja agenta</h3>
           {recommendation ? <>
             {recommendation.cityIndex !== null && <p>Polecam: <strong>{results[recommendation.cityIndex].destination.city}</strong></p>}
@@ -302,7 +342,7 @@ export default function TravelDashboard({ today }: { today: string }) {
             const missing = missingFor(result);
             return missing.length > 0 && <p key={index}>{result.destination.city} · brak danych ze źródeł: {missing.join(", ")}.</p>;
           })}
-        </aside>
+        </aside>}
       </section>}
     </main>
   );

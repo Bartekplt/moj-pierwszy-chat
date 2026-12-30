@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { POST as triage } from "../app/api/email-triage/route.ts";
+import { isTriageBatch, summarizeTriage, updateTriage } from "../lib/email-triage.ts";
 import { cookieForSession, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 
 await initializeAuth();
@@ -16,6 +17,48 @@ function request(text, from = origin) {
     body: JSON.stringify({ text }),
   });
 }
+
+test("wyniki sortowania wymagają osobnego numeru i poprawnego szkicu albo błędu dla każdego maila", () => {
+  const email = { sender: "Ola", subject: "Wymiana", category: "inne", priority: "wysoki",
+    draft: "Jutro wyślemy szczegóły.", reason: "Pilna sprawa.", sources: [] };
+  const failed = { number: 1, error: "Spróbuj ponownie." };
+  assert.equal(isTriageBatch([{ number: 2, email }, failed]), true);
+  assert.equal(isTriageBatch([{ number: 1, email }, failed]), false);
+  assert.equal(isTriageBatch([{ number: 3, email }, failed]), false);
+  assert.equal(isTriageBatch([{ number: 1, email: { ...email, draft: "  " } }]), false);
+  assert.equal(isTriageBatch([null]), false);
+  assert.equal(isTriageBatch([]), false);
+});
+
+test("ponowienie sortowania zachowuje szkic tylko dla maila bez nowego wyniku", () => {
+  const first = { number: 1, email: { priority: "wysoki", draft: "Wymiana" } };
+  const second = { number: 2, email: { priority: "średni", draft: "Zwrot" } };
+  const failed = { number: 1, error: "Spróbuj ponownie." };
+  const updated = { number: 2, email: { priority: "niski", draft: "Potwierdzenie zwrotu" } };
+  const retry = updateTriage([first, second], [updated, failed]);
+  assert.deepEqual(retry, [updated, { ...failed, previous: first.email }]);
+  assert.equal(summarizeTriage(retry).completed, 1);
+  assert.deepEqual(updateTriage(retry, [updated, failed]), retry);
+  assert.deepEqual(updateTriage(retry, [first, second]), [first, second]);
+  assert.deepEqual(updateTriage([], [failed]), [failed]);
+});
+
+test("brak wyników sortowania nie oznacza zera w każdym priorytecie", () => {
+  const failed = [1, 2].map(number => ({ number, error: "Nie udało się posortować maila." }));
+  assert.deepEqual(summarizeTriage(failed), { completed: 0, missing: 2, priorities: [] });
+});
+
+test("priorytety obejmują tylko przeanalizowane wiadomości", () => {
+  const emails = [1, 2].map(number => ({ number, email: { priority: "średni" } }));
+  const priorities = [
+    { priority: "wysoki", count: 0 },
+    { priority: "średni", count: 2 },
+    { priority: "niski", count: 0 },
+  ];
+  assert.deepEqual(summarizeTriage(emails), { completed: 2, missing: 0, priorities });
+  assert.deepEqual(summarizeTriage([...emails, { number: 3, error: "Za długi mail." }]),
+    { completed: 2, missing: 1, priorities });
+});
 
 test("triage odczytuje bazę przed modelem, sprawdza cytaty i sortuje stabilnie mimo błędu maila", async (t) => {
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -95,7 +138,6 @@ test("triage odczytuje bazę przed modelem, sprawdza cytaty i sortuje stabilnie 
       [{ detail: "cena zestawu", reference: fragments[0]?.reference, quote: "Dostawa standardowa kosztuje 140 zł." }],
     ];
     const result = {
-      sender: "klient@example.test",
       subject: email.split("\n")[0],
       category: ["inne", "płatności i faktury", "zamówienia i dostawa", "zwroty i reklamacje", "produkty i oferta"][index],
       priority: ["niski", "niski", "wysoki", "wysoki", "średni"][index],

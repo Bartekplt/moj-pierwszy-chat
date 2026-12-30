@@ -140,13 +140,24 @@ export function extractUserProfile(text: string, answerTo?: CommercePreference):
   return profile;
 }
 
-export function profileFacts(profile: UserProfile | null) {
+export function profileFacts(profile: UserProfile | null): Record<string, string> {
   if (!profile) return {};
   return Object.fromEntries([
     ...(profile.name ? [["imię", profile.name]] : []),
     ...Object.entries(preferenceFields).flatMap(([key, { label }]) =>
       profile.preferences[key] ? [[label, profile.preferences[key]]] : []),
   ]);
+}
+
+export function profileFromFacts(facts: Record<string, string>): UserProfile | null {
+  const values = Object.fromEntries(Object.entries(preferenceFields).flatMap(([key, { label }]) =>
+    Object.hasOwn(facts, label) ? [[key, facts[label]]] : []));
+  const profile = sanitizeUserProfile(facts["imię"], values);
+  const normalized = profileFacts(profile);
+  const entries = Object.entries(facts);
+  if (!entries.length || entries.length !== Object.keys(normalized).length ||
+      entries.some(([label, value]) => normalized[label] !== value)) return null;
+  return profile;
 }
 
 export function profileInstructions(profile: UserProfile | null) {

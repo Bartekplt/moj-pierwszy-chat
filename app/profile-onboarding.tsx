@@ -1,20 +1,49 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
-import { onboardingAnswerLimit, onboardingIntro, onboardingQuestions } from "../lib/profile-onboarding.ts";
+import Mark from "./brand-mark";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { onboardingIntro, onboardingQuestions, profileAnswerError } from "../lib/profile-onboarding.ts";
 
-export type OnboardingResult = "saved" | "already-complete";
+export type OnboardingResult = "saved" | "already-complete" | "skipped" | "returning";
 
-export default function ProfileOnboarding({ onComplete }: { onComplete: (result: OnboardingResult) => void }) {
+export default function ProfileOnboarding({ storageKey, onComplete }: {
+  storageKey: string;
+  onComplete: (result: OnboardingResult) => void;
+}) {
   const submitting = useRef(false);
+  const [ready, setReady] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const fieldErrors = Object.fromEntries(onboardingQuestions.map(({ key }) => [key, profileAnswerError(drafts[key] ?? "", key)]));
+  const invalid = Object.values(fieldErrors).some(Boolean);
+
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(storageKey) === "1") {
+        onComplete("returning");
+        return;
+      }
+    } catch {
+      // Formularz działa również przy zablokowanej pamięci przeglądarki.
+    }
+    setReady(true);
+  }, [storageKey, onComplete]);
+
+  function skip() {
+    if (submitting.current) return;
+    try {
+      localStorage.setItem(storageKey, "1");
+    } catch {
+      // Pominięcie nadal działa do zamknięcia strony.
+    }
+    onComplete("skipped");
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting.current) return;
-    const form = new FormData(event.currentTarget);
-    const answers = Object.fromEntries(onboardingQuestions.map(({ key }) => [key, String(form.get(key) ?? "").trim()]));
+    if (submitting.current || invalid) return;
+    const answers = Object.fromEntries(onboardingQuestions.map(({ key }) => [key, drafts[key]?.trim()]));
     if (Object.values(answers).some((value) => !value)) {
       setError("Odpowiedz na oba pytania.");
       return;
@@ -47,20 +76,30 @@ export default function ProfileOnboarding({ onComplete }: { onComplete: (result:
     }
   }
 
+  if (!ready) return <p className="status" role="status">Otwieram czat…</p>;
+
   return (
     <div className="conversation-empty profile-onboarding">
-      <span className="chat-mark" aria-hidden="true" />
-      <h2>Cześć!</h2>
+      <Mark />
+      <h2>Opowiedz mi o sklepie</h2>
       <p>{onboardingIntro}</p>
       <form onSubmit={submit} aria-busy={pending}>
         {onboardingQuestions.map(({ key, question, example }) => (
           <div key={key}>
             <label htmlFor={`onboarding-${key}`}>{question}</label>
-            <input id={`onboarding-${key}`} name={key} placeholder={example} maxLength={onboardingAnswerLimit}
-              disabled={pending} required />
+            <input id={`onboarding-${key}`} name={key} placeholder={example} value={drafts[key] ?? ""}
+              aria-invalid={Boolean(fieldErrors[key])} aria-describedby={fieldErrors[key] ? `onboarding-${key}-error` : undefined}
+              disabled={pending} required onChange={event => {
+                setDrafts({ ...drafts, [key]: event.target.value });
+                setError("");
+              }} />
+            {fieldErrors[key] && <div className="error" id={`onboarding-${key}-error`} role="alert">{fieldErrors[key]}</div>}
           </div>
         ))}
-        <button type="submit" disabled={pending}>{pending ? "Zapisuję…" : "Zapisz odpowiedzi"}</button>
+        <div className="onboarding-actions">
+          <button type="submit" disabled={pending || invalid}>{pending ? "Zapisuję…" : "Zapisz i przejdź do czatu"}</button>
+          <button type="button" className="secondary" disabled={pending} onClick={skip}>Pomiń</button>
+        </div>
         {error && <div className="error" role="alert">{error}</div>}
       </form>
     </div>

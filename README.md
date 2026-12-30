@@ -1,4 +1,49 @@
-# Mój chatbot — LABA
+# Boguś — LABA
+
+## Bezpieczna premiera
+
+Przed wdrożeniem uruchom w SQL Editor skrypt `Bogus-bezpieczna-premiera.sql`.
+Nowa instalacja zawiera ten sam fragment na końcu `baza.sql`. Do czasu aktualizacji
+bazy aplikacja wstrzyma płatne wywołania. Poprzednie pomiary pozostają bez zmian.
+
+### Kontrola kosztów
+
+- `RATE_LIMIT_PER_HOUR` i `DAILY_TOKEN_LIMIT` nadal dotyczą konta. Przed każdym
+  wywołaniem serwer rezerwuje szacowany koszt wejścia w tokenach i limit odpowiedzi.
+  Szacunek uwzględnia bieżącą historię, wyniki narzędzi i zdjęcia. Dłuższy dokument
+  lub zadanie w kilku krokach może wymagać więcej niż całej puli. Przy odmowie
+  pomóż użytkownikowi zawęzić zadanie. Limity odnawiają się według czasu polskiego.
+- Po pełnym pomiarze baza zwalnia niewykorzystaną część. Gdy odpowiedź zostanie
+  przerwana lub brakuje pomiaru, rezerwacja obciąża budżet do północy. Wpisy
+  z `api_usage.reserved_tokens > 0` z poprzednich dni pozwalają wyjaśnić braki
+  w rozliczeniach. Statystyki pokazują wyłącznie pomiary dostawcy.
+- `PROJECT_DAILY_CALL_LIMIT` obejmuje wszystkie wywołania modeli, także osobne
+  kroki, tytuły, wyszukiwanie w bazie wiedzy i automatyzacje. Domyślna pula to 500
+  dziennie. W jej ramach obowiązują osobne pułapy dla obrazów
+  (`IMAGE_DAILY_CALL_LIMIT`, 20), zdarzeń (`WEBHOOK_DAILY_CALL_LIMIT`, 100)
+  i podsumowań porannych (`BRIEFING_DAILY_CALL_LIMIT`, 5). Liczą się przyznane
+  próby, również gdy usługodawca nie odpowiedział. Automatyzacje korzystają tylko
+  z limitów projektu. Każdy limit wymaga dodatniej liczby całkowitej.
+- Przed udostępnieniem produktu ustaw też limit wydatków dla dedykowanego klucza
+  w panelu OpenRouter. Dostawca sam liczy tokeny i osobno wycenia niektóre usługi,
+  w tym grafiki i wyszukiwanie w sieci.
+
+### Dane klientów
+
+Archiwum pokazuje wspólne raporty ręczne i poranne. Tylko administratorzy
+z potwierdzonym adresem w `ADMIN_EMAILS` mogą zobaczyć notatki z automatyzacji.
+Obsługiwane zdarzenia to `nowa_opinia` i `nowa_reklamacja`. Używaj technicznych
+identyfikatorów zdarzeń bez danych klienta i przesyłaj najwyżej 16 KiB.
+Serwer zachowuje identyfikator, typ i gotową notatkę. Numer zamówienia dopisuje
+lokalnie do reklamacji. Po 30 dniach pierwszy kolejny zapis nowego raportu lub
+zdarzenia zastąpi treść nowej notatki komunikatem i usunie jej źródła.
+Identyfikator zostanie do wykrywania powtórek. Zakończone wpisy sprzed migracji
+wymagają osobnego przeglądu przez administratora.
+
+Wiadomości, pliki i dokumenty przygotuj bez danych osobowych. Filtry rozpoznają
+PESEL i wybrane dane kontaktowe. Nie zapewniają pełnej anonimizacji tekstu ani zdjęć.
+Korespondencja z wykrytym numerem PESEL jest pomijana osobno. Do wspólnej bazy
+wiedzy dodawaj tylko materiały przeznaczone dla wszystkich użytkowników.
 
 ## Jeden endpoint agenta
 
@@ -6,7 +51,9 @@
 
 - `{"mode":"chat","messages":[...]}` — rozmowa strumieniowana przez `streamText`,
   z narzędziami wyszukiwania, czasu, obrazów, dokumentów i codziennej pracy.
-  Limit to `isStepCount(6)`. Zdjęcia i dokumenty są częściami `file`.
+  Serwer przyjmuje do 32 wiadomości, 64 KiB tekstu i 3 plików o łącznym rozmiarze
+  do 4 MiB. Całe żądanie z kodowaniem plików może mieć do 6 MiB. Odpowiedź
+  w jednym kroku to do 2048 tokenów lub 768 przy analizie zdjęcia.
 - `{"mode":"analyze","message":"treść wiadomości klienta"}` — kompletny wynik JSON,
   generowany przez `generateText` z `Output.object` i walidowany po stronie serwera.
 - `{"mode":"sheet-write","confirmation":"…"}` — zapis w Google Sheets po zatwierdzeniu
@@ -37,7 +84,8 @@ krótki przegląd zebranych wyników. Przy zadaniu złożonym agent ma przeczyta
 narzędzia przed wyborem kolejnego kroku.
 
 Jedno zadanie w czacie może wykonać do 16 wywołań narzędzi i trwa do 60 sekund.
-Na narzędzie przypada do 10 sekund. Wyszukiwanie natywne odbywa się podczas
+W tym czasie generowanie obrazu może trwać do 45 sekund, a każde z pozostałych
+narzędzi do 10 sekund. Wyszukiwanie natywne odbywa się podczas
 żądania OpenRouter, więc dla żądań z tym narzędziem obowiązuje limit 10 sekund
 na całe żądanie. Po błędzie czat pokazuje przyczynę i zebrane ustalenia.
 Pod odpowiedzią widać liczbę kroków modelu, wywołań i czas w sekundach.
@@ -57,12 +105,25 @@ Do grafiki można użyć własnego opisu albo jednej z trzech podpowiedzi pod cz
 - `wikipedia` — krótki wstęp z polskiej Wikipedii. Link do artykułu pojawia się w źródłach czatu.
 - `kalkulator` — dodawanie, odejmowanie, mnożenie lub dzielenie dwóch osobno podanych liczb.
 - `czas` — aktualny czas w wybranej strefie IANA. `aktualnyCzas` nadal podaje czas w Polsce.
-- `notatki` — prywatne notatki konta zapisane w Supabase, dostępne także po ponownym zalogowaniu. Każda może mieć do 500 znaków, a narzędzie pokazuje 20 najnowszych.
+- `notatki` — prywatne notatki konta zapisane w Supabase, dostępne także po ponownym zalogowaniu. Każda może mieć do 500 znaków. Aby odczytać ostatnie 20, napisz osobno „Pokaż moje notatki”.
 - `diagnostyka` — nazwa modelu rozmowy, narzędzia, limit kroków i informacja tak/nie o wymaganych zmiennych.
 - `oswiadczeniaZdrowotneUE` — wyszukuje po składniku oświadczenia dla żywności i suplementów dla ludzi w [rejestrze Komisji Europejskiej](https://food.ec.europa.eu/food-safety/labelling-and-nutrition/nutrition-and-health-claims/eu-register-health-claims_en). Zwraca status, warunki i ograniczenia wpisu, a czat pokazuje link do źródła.
 
 Przykłady w zwykłym czacie: „Jaka dziś pogoda w Poznaniu?”, „Ile złotych to 25 EUR według NBP?”,
 „Streść hasło Warszawa z Wikipedii”, „Zapisz notatkę: sprawdzić zapasy”, „Pokaż moje notatki”.
+
+W czacie narzędzia mogą jedynie zaproponować zapis notatki lub zmianę profilu.
+Gdy napiszesz „Zapisz notatkę: sprawdzić zapasy” w jednym wierszu, aplikacja sama
+przygotuje podgląd tekstu po dwukropku. Nie wywoła modelu. Po wpisaniu „Pokaż
+notatki o dostawcach” serwer wybierze pasujące wpisy z 20 najnowszych notatek.
+Sprawdź treść i zatwierdź ją przyciskiem w ostatniej odpowiedzi w ciągu 10 minut.
+Anulowanie, nowa wiadomość i odświeżenie zamykają propozycję. Potwierdzenie wymaga
+tej samej sesji i podlega limitowi żądań. Nie uruchamia modelu. Po odczycie prywatnego
+źródła w danej odpowiedzi serwer ogranicza kolejne narzędzia, w tym wyszukiwarkę
+i generowanie obrazu. Zadanie wymagające osobnego źródła zleć w osobnej wiadomości.
+Po przesłaniu zdjęcia możesz poprosić o nową grafikę lub wyszukiwanie w internecie.
+Przy takim samodzielnym zadaniu Boguś użyje tylko nowej wiadomości. Wpisz w niej
+wszystkie potrzebne informacje.
 
 ## PDF i arkusze
 
@@ -89,12 +150,26 @@ OpenRouter. Cały plik nie jest wysyłany do modelu.
 1. W Google Cloud włącz Google Sheets API i skonfiguruj dedykowane
    [konto usługi](https://developers.google.com/identity/protocols/oauth2/service-account).
 2. Udostępnij temu kontu tylko wskazany arkusz jako przeglądający lub edytujący.
-   Osoby zalogowane w tym czacie mogą korzystać z udostępnionych i dopuszczonych arkuszy.
+   Dostęp w Google jest dodatkowo ograniczony przez uprawnienia w aplikacji.
 3. Ustaw na serwerze `GOOGLE_SHEETS_CLIENT_EMAIL` i `GOOGLE_SHEETS_PRIVATE_KEY`
    z danych konta usługi oraz `GOOGLE_SHEETS_ALLOWED_IDS` z identyfikatorami arkuszy,
    oddzielonymi przecinkami. Identyfikator znajduje się w URL-u po `/spreadsheets/d/`.
    Na Vercel ustaw wartości w zmiennych projektu dla Production i ponów wdrożenie.
    Klucza nie umieszczaj w repozytorium ani w czacie.
+4. W `GOOGLE_SHEETS_ACCESS_JSON` przypisz identyfikatorowi użytkownika z Supabase
+   prawa do poszczególnych arkuszy. Zastąp poniższe oznaczenia właściwymi identyfikatorami.
+
+   ```json
+   { "<UUID konta>": { "<ID pierwszego arkusza>": "read", "<ID drugiego arkusza>": "write" } }
+   ```
+
+   `read` pozwala czytać, a `write` dodatkowo przygotować i potwierdzić zapis.
+   Każdy arkusz musi być również na liście `GOOGLE_SHEETS_ALLOWED_IDS`. Bez mapy
+   wyłącznie administratorzy mogą czytać. Po ustawieniu mapy każdy potrzebuje
+   wpisu, także administrator. Pusta mapa lub błędna konfiguracja blokuje dostęp.
+   Do potwierdzania zmian wymagany jest też serwerowy `SHEET_CONFIRMATION_SECRET`
+   o długości co najmniej 32 bajtów. Po zmianie uprawnień uruchom serwer ponownie
+   lub wdróż nową konfigurację.
 
 ## Analiza wiadomości klienta sklepu
 

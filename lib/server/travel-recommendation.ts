@@ -1,3 +1,4 @@
+import { budgetedModel } from "./model-budget.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { UsageTicket } from "./rate-limit.ts";
 import { generateText } from "ai";
@@ -24,6 +25,7 @@ export async function recommendTravelCity(cities: [City, City], date: string, si
   const firstSevere = (firstWarning?.number ?? 0) >= 3;
   const secondSevere = (secondWarning?.number ?? 0) >= 3;
   if ((firstSevere || secondSevere) && (!firstWarning || !secondWarning || (firstSevere && secondSevere))) {
+    await ticket?.markUnused();
     return { cityIndex: null, reasons: ["Ostrzeżenia MSZ lub brak porównywalnych informacji o bezpieczeństwie nie pozwalają polecić jednego z miast."] };
   }
 
@@ -57,7 +59,10 @@ export async function recommendTravelCity(cities: [City, City], date: string, si
       text: `Bieżąca różnica czasu względem Polski jest mniejsza dla miasta ${cities[firstOffset < secondOffset ? 0 : 1].destination.city} (${Math.min(firstOffset, secondOffset)} min wobec ${Math.max(firstOffset, secondOffset)} min).` });
   }
 
-  if (!facts.length) return { cityIndex: null, reasons: ["Dostępne dane nie wykazały różnicy, na której można oprzeć rekomendację."] };
+  if (!facts.length) {
+    await ticket?.markUnused();
+    return { cityIndex: null, reasons: ["Dostępne dane nie wykazały różnicy, na której można oprzeć rekomendację."] };
+  }
 
   const eligible = firstSevere || secondSevere ? facts.filter(({ cityIndex }) => cityIndex === (firstSevere ? 1 : 0)) : facts;
   const fallback = eligible.filter(({ cityIndex }) => cityIndex === eligible[0].cityIndex).slice(0, 2);
@@ -68,7 +73,7 @@ export async function recommendTravelCity(cities: [City, City], date: string, si
     try {
       const agentSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
       const { text, finishReason } = await abortable(agentSignal, () => generateText({
-        model: createOpenRouter({ apiKey }).chat(model),
+        model: budgetedModel(createOpenRouter({ apiKey }).chat(model), ticket),
         instructions: "Wybierz jedno miasto na krótki wyjazd na podstawie poniższych faktów. " +
           "Uwzględnij najpierw ostrzeżenia MSZ, potem szansę opadów, dzień wolny i różnicę czasu. " +
           "Zwróć wyłącznie numer jednego lub dwóch faktów przemawiających za tym samym miastem, np. 1,4.",
@@ -83,6 +88,8 @@ export async function recommendTravelCity(cities: [City, City], date: string, si
     } catch {
       signal.throwIfAborted();
     }
+  } else {
+    await ticket?.markUnused();
   }
   return { cityIndex: selection[0].cityIndex, reasons: selection.map(({ text }) => text) };
 }

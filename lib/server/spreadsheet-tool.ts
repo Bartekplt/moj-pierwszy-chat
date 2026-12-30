@@ -3,11 +3,13 @@ import { tool } from "ai";
 import { z } from "zod";
 import { cellRows, GOOGLE_PREVIEW, rangeInput, sheetName, spreadsheetId, XLSX_RESULT } from "../spreadsheets.ts";
 import type { ChatDocument } from "./document-input.ts";
-import { openGoogleSheet, prepareGoogleWrite } from "./google-sheets.ts";
+import { prepareGoogleWrite, readGoogleSheet } from "./google-sheets.ts";
 import { createWorkbookReader } from "./xlsx.ts";
 import { SpreadsheetError } from "./spreadsheet-error.ts";
+import { hasPrivateDocumentData, maskCustomerContacts } from "./customer-data.ts";
+import { blockedDocument, containsDocumentInstructions } from "./input-validation.ts";
 
-export function createSpreadsheetTool(request: Request, session: AuthSession | undefined, document: ChatDocument | undefined, googleIds: Set<string>) {
+export function createSpreadsheetTool(request: Request, session: AuthSession, document: ChatDocument | undefined, googleIds: Set<string>) {
   const workbook = createWorkbookReader(document);
   return tool({
     description: "Czyta i edytuje arkusz. Dla XLSX używaj ostatniego załącznika, dla Google arkusza wskazanego linkiem użytkownika. " +
@@ -37,7 +39,7 @@ export function createSpreadsheetTool(request: Request, session: AuthSession | u
         if (operacja === "edycja") {
           return await prepareGoogleWrite(session, { id: id!, karta: karta!, zakres: zakres!, wartosci: wartosci! }, signal);
         }
-        const sheet = openGoogleSheet(id!, signal);
+        const sheet = readGoogleSheet(session, id!, signal);
         if (operacja === "karty") return await sheet.list();
         return { karta, zakres, wiersze: await sheet.values(karta!, zakres!) };
       } catch (error) {
@@ -48,12 +50,30 @@ export function createSpreadsheetTool(request: Request, session: AuthSession | u
     },
     toModelOutput: ({ output }) => {
       if ("base64" in output && output.typ === XLSX_RESULT) {
+        if (containsDocumentInstructions(output.karta)) {
+          return { type: "text", value: "Utworzono kopię XLSX. Plik można pobrać w rozmowie." };
+        }
         return { type: "text", value: `Utworzono kopię XLSX. Zmieniono ${output.karta}, ${output.zakres}. Plik można pobrać w rozmowie.` };
       }
       if ("potwierdzenie" in output && output.typ === GOOGLE_PREVIEW) {
+        if (containsDocumentInstructions(output.nazwa + "\n" + output.karta)) {
+          return { type: "text", value: "Zmiany w Google Sheets czekają na zatwierdzenie przyciskiem w czacie." };
+        }
         return { type: "text", value: `Podgląd Google Sheets: ${output.nazwa}, karta ${output.karta}, zakres ${output.zakres}. Zmiany czekają na zatwierdzenie przyciskiem w czacie.` };
       }
-      return { type: "text", value: JSON.stringify(output) };
+      if (hasPrivateDocumentData(JSON.stringify(output))) {
+        return { type: "text", value: "Wybierz zakres arkusza bez danych osobowych." };
+      }
+      // Sprawdzamy tekst komórek i nazw przed zakodowaniem do JSON.
+      // Zachowujemy granice wierszy i nie zmieniamy pliku użytkownika.
+      const fields: string[] = [];
+      const value = JSON.stringify(output, (_key, cell) => {
+        if (typeof cell !== "string") return cell;
+        fields.push(cell);
+        return maskCustomerContacts(cell);
+      });
+      if (containsDocumentInstructions(fields.join("\n"))) return { type: "text", value: blockedDocument };
+      return { type: "text", value };
     },
   });
 }

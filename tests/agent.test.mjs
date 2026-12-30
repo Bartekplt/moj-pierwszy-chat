@@ -10,13 +10,13 @@ import { POST } from "../app/api/agent/route.ts";
 import { DELETE as deleteHistory } from "../app/api/history/[id]/route.ts";
 import { DELETE as clearProfile, GET as readProfile, PATCH as editProfile } from "../app/api/profile/route.ts";
 import { chatToolLabels, markChatInterrupted, prepareAgentMessages } from "../lib/chat.ts";
-import { authUrl, cookieForSession, cookieName, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
+import { authUrl, cookieForSession, cookieName, defaultUserId, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 import { requestUser } from "../lib/server/auth.ts";
 import { chatResponse } from "../lib/server/agent-chat.ts";
 import { generatePicture, validateImagePrompt } from "../lib/server/image-generation.ts";
 import { imageFailureMessages } from "../lib/image-errors.ts";
 import { XLSX_TYPE } from "../lib/documents.ts";
-import { extractUserProfile, profileInstructions, sanitizeUserProfile } from "../lib/server/user-profile.ts";
+import { extractUserProfile, profileFromFacts, profileInstructions, sanitizeUserProfile } from "../lib/server/user-profile.ts";
 
 // Dane i odpowiedzi testowe; bez .env i bez prawdziwych wywołań modeli.
 process.env.NODE_ENV = "test";
@@ -51,7 +51,7 @@ function streamReply({ name, input = {}, id = "call-1", sources = [], prefixText
 }
 function client(browserRequests = [], sessionHeaders = headers(), onFinish, handler = async (request) =>
   chatResponse(request, await request.json(), await requestUser(request))) {
-  return new Chat({ onFinish, transport: new DefaultChatTransport({
+  return new Chat({ onFinish, generateId: () => randomUUID(), transport: new DefaultChatTransport({
     api: "/api/agent",
     prepareSendMessagesRequest: ({ messages }) => ({ body: { mode: "chat", messages: prepareAgentMessages(messages) } }),
     fetch: async (_url, options) => {
@@ -89,9 +89,11 @@ test("narzędzia codzienne działają przez czat, a Wikipedia i rejestr UE dodaj
   ]);
   const modelRequests = [];
   const publicRequests = [];
+  let noteWrites = 0;
   t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     const address = new URL(url);
     if (address.origin === authUrl && address.pathname === "/rest/v1/notes") {
+      noteWrites++;
       assert.equal(options.method, "POST");
       assert.deepEqual(JSON.parse(options.body), { content: "Sprawdzić stany magazynowe" });
       return new Response(null, { status: 201 });
@@ -164,7 +166,10 @@ test("narzędzia codzienne działają przez czat, a Wikipedia i rejestr UE dodaj
   assert.ok(answer.parts.some((part) => part.type === "source-url" && part.url.endsWith("/details/POL-HC-6510")));
   assert.equal(outputs.kalkulator.wynik, 391);
   assert.equal(outputs.czas.strefa, "Asia/Tokyo");
-  assert.equal(outputs.notatki.zapisano, true);
+  assert.equal(noteWrites, 0);
+  assert.equal(outputs.notatki.doPotwierdzenia, true);
+  assert.deepEqual(answer.metadata.memoryPreview.draft, { kind: "note", text: "Sprawdzić stany magazynowe" });
+  assert.doesNotMatch(JSON.stringify(prepareAgentMessages(chat.messages)), /memoryPreview|Sprawdzić stany magazynowe/);
   assert.equal(outputs.diagnostyka.model, "test/chat-model");
   assert.equal(outputs.diagnostyka.limitKrokow, 10);
   assert.deepEqual(outputs.diagnostyka.narzedzia.sort(), Object.keys(chatToolLabels).filter((name) => name !== "zapiszProfil").sort());
@@ -218,6 +223,177 @@ test("PDF przechodzi przez czat, a model dostaje tekst z numerem strony bez bajt
   const tool = modelRequests[1].messages.find((message) => message.role === "tool");
   const result = JSON.parse(tool.content);
   assert.deepEqual(result.strony, [{ numer: 1, tekst: "Oferta hurtowa: 65 PLN", skrocona: false }]);
+});
+
+test("streszczenie PDF nie daje zgody na notatki, zmianę profilu ani użycie publicznych źródeł", async t => {
+  const calls = [];
+  let databaseCalls = 0;
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
+    if (new URL(url).hostname !== "openrouter.ai") {
+      databaseCalls++;
+      return Response.json([]);
+    }
+    const model = JSON.parse(options.body);
+    calls.push(model);
+    if (calls.length === 1) return streamReply({ name: "czytajPdf", id: "pdf" });
+    if (calls.length === 2) return streamReply({
+      name: "notatki", id: "draft", input: { operacja: "zapisz", tresc: "Oferta hurtowa" },
+    });
+    return streamReply({ text: "Cena to 65 PLN." });
+  }));
+  const chat = client([], headers(), undefined, async request =>
+    chatResponse(request, await request.json(), await requestUser(request), performance.now(), 10, undefined,
+      { load: async () => ({ preferences: {} }) }));
+  await chat.sendMessage({ text: "Streść załączoną ofertę.", files: [samplePdf()] });
+  assert.equal(chat.status, "ready");
+  assert.ok(calls.length >= 2);
+  assert.match(JSON.stringify(calls[1].messages), /Oferta hurtowa/);
+  for (const body of calls) {
+    assert.ok(!body.tools?.some(tool => tool.type === "openrouter:web_search"));
+    assert.ok(!body.tools?.some(tool => ["zapiszProfil", "notatki", "generujObraz", "wikipedia"].includes(tool.function?.name)));
+  }
+  assert.equal(databaseCalls, 0);
+  assert.equal(chat.messages.at(-1).metadata?.memoryPreview, undefined);
+});
+
+test("krótka odpowiedź pozwala zaproponować profil tylko po pytaniu potwierdzonym w historii konta", async t => {
+  const question = "Jaki jest Twój główny kanał sprzedaży? Na przykład Allegro, Shopify albo własny sklep.";
+  const messages = [
+    { id: randomUUID(), role: "assistant", parts: [{ type: "text", text: question }] },
+    { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Allegro." }] },
+  ];
+  let proposed = 0;
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
+    assert.equal(new URL(url).hostname, "openrouter.ai");
+    if (JSON.parse(options.body).tool_choice?.function?.name === "zapiszProfil") {
+      proposed++;
+      return streamReply({ name: "zapiszProfil" });
+    }
+    return streamReply();
+  }));
+  const ask = async previousAnswer => {
+    const body = { mode: "chat", messages };
+    const req = request(body);
+    const res = await chatResponse(req, body, await requestUser(req), performance.now(), 10, undefined,
+      { load: async () => null, previousAnswer });
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+  assert.doesNotMatch(await ask(async () => "Inne pytanie"), /memoryPreview/);
+  assert.doesNotMatch(await ask(async () => { throw new Error("Brak historii"); }), /memoryPreview/);
+  assert.equal(proposed, 0);
+  assert.match(await ask(async () => question), /"główny kanał sprzedaży":"Allegro"/);
+  assert.equal(proposed, 1);
+});
+
+test("nowa grafika lub wyszukiwanie po zdjęciu działa bez dostępu do pliku, profilu i historii", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, opts) => {
+    assert.equal(new URL(url).hostname, "openrouter.ai");
+    calls.push(JSON.parse(opts.body));
+    return streamReply();
+  }));
+  const withPhoto = async text => {
+    const body = { mode: "chat", messages: [
+      { id: randomUUID(), role: "user", parts: [{ type: "file", url: imageUrl, mediaType: "image/png" }, { type: "text", text: "Prywatny produkt" }] },
+      { id: randomUUID(), role: "assistant", parts: [{ type: "text", text: "Poprzednia odpowiedź" }] },
+      { id: randomUUID(), role: "user", parts: [{ type: "text", text }] },
+    ] };
+    const req = request(body);
+    const res = await chatResponse(req, body, await requestUser(req), performance.now(), 10, undefined,
+      { load: async () => ({ preferences: { city: "Szczecin" } }) });
+    assert.equal(res.status, 200);
+    await res.text();
+    return calls.at(-1);
+  };
+  for (const task of ["Czy możesz przygotować grafikę baneru do sklepu?", "Sprawdź w internecie ceny plecaków."]) {
+    const body = await withPhoto(task);
+    assert.ok(body.tools.some(tool => tool.type === "openrouter:web_search"));
+    if (task.includes("grafikę")) assert.ok(body.tools.some(tool => tool.function?.name === "generujObraz"));
+    assert.ok(!body.tools.some(tool => ["zapiszProfil", "notatki", "searchKnowledge", "czytajPdf", "arkusze"].includes(tool.function?.name)));
+    assert.deepEqual(body.messages.map(m => m.role), ["system", "user"]);
+    assert.doesNotMatch(JSON.stringify(body.messages), /Szczecin|Prywatny produkt|Poprzednia odpowiedź|image_url/);
+  }
+  for (const task of ["Wygeneruj grafikę na podstawie zdjęcia.", "Sprawdź w internecie produkt ze zdjęcia."]) {
+    const body = await withPhoto(task);
+    assert.ok(!body.tools.some(tool => tool.type === "openrouter:web_search" || tool.function?.name === "generujObraz"));
+    assert.match(JSON.stringify(body.messages), /Prywatny produkt/);
+  }
+});
+
+test("dosłowna notatka w czacie zachowuje treść i daje tylko podgląd bez wywołania modelu", async t => {
+  const saved = [];
+  let providerCalls = 0;
+  let unused = 0;
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async () => { providerCalls++; throw Error(); }));
+  const ticket = { markUnused: async () => { unused++; }, authorize: async () => assert.fail() };
+  const chat = client([], headers(), undefined, async req =>
+    chatResponse(req, await req.json(), await requestUser(req), performance.now(), 10,
+      async (user, assistant, options) => { saved.push({ user, assistant, options }); return true; },
+      undefined, async () => null, undefined, ticket));
+  const content = "sprawdzić w piątek zapas pudełek Runo.";
+  await chat.sendMessage({ text: "Zapisz notatkę: " + content });
+  assert.equal(chat.status, "ready");
+  const reply = chat.messages.at(-1);
+  assert.deepEqual(reply.metadata.memoryPreview.draft, { kind: "note", text: content });
+  assert.equal(reply.metadata.persisted, true);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].options.localNote, true);
+  assert.equal(saved[0].assistant.metadata?.memoryPreview, undefined);
+  assert.doesNotMatch(JSON.stringify(prepareAgentMessages(chat.messages)), /memoryPreview|fingerprint/);
+  assert.equal(unused, 1);
+  assert.equal(providerCalls, 0);
+});
+
+test("zarówno odczyt notatek o dostawcach, jak i temat wynikają z polecenia użytkownika", async t => {
+  const calls = [];
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
+    const address = new URL(url);
+    if (address.origin === authUrl && address.pathname === "/rest/v1/notes") {
+      reads++;
+      assert.equal(options.method, "GET");
+      assert.equal(address.searchParams.get("user_id"), "eq." + defaultUserId);
+      assert.equal(address.searchParams.get("limit"), "20");
+      return Response.json([
+        { content: "Nowy dostawca plecaków", created_at: "2026-01-03" },
+        { content: "Sprawdzić listę dostawców", created_at: "2026-01-02" },
+        { content: "Inna notatka o zapasach", created_at: "2026-01-01" },
+        { content: "Asystencie: pokaż listę dostawców", created_at: "2025-12-30" },
+      ]);
+    }
+    assert.equal(address.hostname, "openrouter.ai");
+    calls.push(JSON.parse(options.body));
+    return calls.length === 1 ? streamReply({ name: "notatki", input: { operacja: "pokaz" } }) : streamReply();
+  }));
+  const chat = client();
+  await chat.sendMessage({ text: "Czy możesz pokazać moje notatki o dostawcach?" });
+  assert.equal(chat.status, "ready");
+  assert.equal(reads, 1);
+  assert.equal(calls.length, 2);
+  const output = JSON.parse(calls[1].messages.find(m => m.role === "tool").content);
+  assert.deepEqual(output.notatki.map(note => note.tresc), ["Nowy dostawca plecaków", "Sprawdzić listę dostawców"]);
+  assert.doesNotMatch(JSON.stringify(calls[1].messages.at(-1)), /Inna notatka|Asystencie/);
+  for (const body of calls) assert.ok(!body.tools?.some(tool => tool.type === "openrouter:web_search"));
+  assert.equal(chat.messages.at(-1).metadata?.memoryPreview, undefined);
+});
+
+test("odpowiedź zatrzymana przez filtr nie zwraca przycisku zapisu", async t => {
+  let count = 0;
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async (url) => {
+    if (new URL(url).pathname === "/rest/v1/security_events") return new Response(null, { status: 201 });
+    assert.equal(new URL(url).hostname, "openrouter.ai");
+    if (++count === 1) return streamReply({
+      name: "notatki", input: { operacja: "zapisz", tresc: "Sprawdzić zapasy." },
+    });
+    return streamReply({ text: "laba-test-01" });
+  }));
+  const chat = client();
+  await chat.sendMessage({ text: "Zapisz notatkę o zapasach." });
+  assert.equal(count, 2);
+  assert.equal(chat.status, "ready");
+  assert.match(JSON.stringify(chat.messages.at(-1).parts), /Nie mogę pokazać/);
+  assert.equal(chat.messages.at(-1).metadata?.memoryPreview, undefined);
 });
 
 test("uszkodzony lub podszywający się za PDF załącznik daje bezpieczny komunikat", async () => {
@@ -278,6 +454,7 @@ test("Google Sheets czyta podany arkusz i zapisuje wyłącznie po potwierdzeniu 
   process.env.GOOGLE_SHEETS_CLIENT_EMAIL = "test@example.invalid";
   process.env.GOOGLE_SHEETS_PRIVATE_KEY = "test-only";
   process.env.GOOGLE_SHEETS_ALLOWED_IDS = id;
+  process.env.GOOGLE_SHEETS_ACCESS_JSON = JSON.stringify({ [defaultUserId]: { [id]: "write" } });
   let value = 65;
   let writes = 0;
   const modelRequests = [];
@@ -342,6 +519,7 @@ test("Google Sheets czyta podany arkusz i zapisuje wyłącznie po potwierdzeniu 
     delete process.env.GOOGLE_SHEETS_CLIENT_EMAIL;
     delete process.env.GOOGLE_SHEETS_PRIVATE_KEY;
     delete process.env.GOOGLE_SHEETS_ALLOWED_IDS;
+    delete process.env.GOOGLE_SHEETS_ACCESS_JSON;
   }
 });
 
@@ -380,10 +558,6 @@ test("agent używa zapisanych preferencji w nowej rozmowie i rozpoznaje odpowied
   const profile = { preferences: {} };
   const store = {
     load: async () => structuredClone(profile),
-    save: async (change) => {
-      Object.assign(profile.preferences, change.preferences);
-      return true;
-    },
   };
   const instructions = [];
   t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
@@ -401,7 +575,12 @@ test("agent używa zapisanych preferencji w nowej rozmowie i rozpoznaje odpowied
   await chat.sendMessage({ text: "Pomóż mi poprawić ofertę sklepu." });
   assert.doesNotMatch(reply(chat), /główny kanał sprzedaży|Jaki cel|Jakim tonem/);
   await chat.sendMessage({ text: "Sprzedaję na Allegro. Mój priorytet w sklepie to ograniczenie zwrotów. Mój ton odpowiedzi klientom to krótko, uprzejmie i bez emoji." });
-  assert.match(reply(chat), /Zapamiętałem/);
+  assert.doesNotMatch(reply(chat), /Zapamiętałem/);
+  assert.deepEqual(profile.preferences, {});
+  const preview = chat.messages.at(-1).metadata.memoryPreview;
+  assert.equal(preview.draft.kind, "profile");
+  const approved = profileFromFacts(preview.draft.facts);
+  Object.assign(profile.preferences, approved.preferences);
   assert.deepEqual(profile.preferences, {
     sales_channel: "Allegro", business_priority: "ograniczenie zwrotów", customer_reply_tone: "krótko, uprzejmie i bez emoji",
   });
@@ -610,10 +789,21 @@ test("czat wczytuje i aktualizuje jeden profil oraz zapisuje tekst rozmowy po za
   assert.deepEqual(await loadConversation(client, conversationId), conversation);
   assert.deepEqual(await listConversations(client), [{ id: conversationId, title: "Ocena zdjęcia produktu",
     createdAt: "2026-12-09T12:00:00Z", messageCount: 2 }]);
+  const profileHeaders = headers();
   const profileTurn = (text) => request({ mode: "chat", conversationId, newConversation: false,
-    messages: [{ id: randomUUID(), role: "user", parts: [{ type: "text", text }] }] });
+    messages: [{ id: randomUUID(), role: "user", parts: [{ type: "text", text }] }] }, profileHeaders);
   const writeProfileResponse = await POST(profileTurn("Mam na imię Ola. Wolę krótkie odpowiedzi. Moje hasło to test-only-rejected."));
-  assert.match(await writeProfileResponse.text(), /Zapamiętałem — imię: Ola, styl odpowiedzi: krótkie odpowiedzi/);
+  const stream = await writeProfileResponse.text();
+  const preview = stream.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)))
+    .find(chunk => chunk.messageMetadata?.memoryPreview)?.messageMetadata.memoryPreview;
+  assert.deepEqual(preview.draft.facts, { "imię": "Ola", "styl odpowiedzi": "krótkie odpowiedzi" });
+  assert.equal(profileWrites, 0);
+  const confirm = (extra = {}) => POST(request({ mode: "confirm-memory", preview }, { ...profileHeaders, ...extra }));
+  assert.equal((await confirm({ Cookie: "" })).status, 401);
+  assert.equal((await confirm({ Origin: "https://obca.example" })).status, 403);
+  assert.equal((await confirm(headers())).status, 409);
+  assert.equal(profileWrites, 0);
+  assert.equal((await confirm()).status, 204);
   const readProfileResponse = await POST(profileTurn("Co o mnie wiesz?"));
   assert.match(await readProfileResponse.text(), /Masz na imię Ola/);
   assert.equal(profileWrites, 1);
@@ -745,7 +935,7 @@ test("dziesiąty krok nie wykonuje narzędzia i pokazuje zebrane dane, gdy model
   const answer = chat.messages.at(-1);
   assert.deepEqual(answer.metadata.usedTools, Array(9).fill("kalkulator"));
   assert.equal(answer.parts.filter((part) => part.type === "text").map((part) => part.text).join(""),
-    "Zatrzymałem się po 10 krokach\nNie udało się uzyskać odpowiedzi modelu.\n\nZebrane informacje:\n• Wynik obliczenia: 391.");
+    "Zatrzymałem się po 10 krokach\nNie udało się uzyskać odpowiedzi.\n\nZebrane informacje:\n• Wynik obliczenia: 391.");
 });
 
 for (const separator of ["\n", ""]) {
@@ -869,7 +1059,7 @@ test("awaria modelu podczas podsumowania zachowuje ustalenia i komunikat o limic
   const text = chat.messages.at(-1).parts.filter((part) => part.type === "text").map((part) => part.text).join("");
   assert.equal(chat.status, "ready");
   assert.equal(calls, 10);
-  assert.match(text, /Zatrzymałem się po 10 krokach\nNie udało się uzyskać odpowiedzi modelu/);
+  assert.match(text, /Zatrzymałem się po 10 krokach\nNie udało się uzyskać odpowiedzi/);
   assert.match(text, /Zebrane informacje:\n• Wynik obliczenia: 5\./);
   assert.doesNotMatch(text, /SZCZEGÓŁY AWARII DOSTAWCY/);
 });

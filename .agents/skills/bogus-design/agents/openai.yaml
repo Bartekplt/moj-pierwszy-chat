@@ -1,0 +1,6 @@
+interface:
+  display_name: "Boguś Design System"
+  short_description: "Spójny wygląd i kontrola interfejsu Bogusia"
+  default_prompt: "Użyj $bogus-design, żeby sprawdzić zgodność interfejsu Bogusia z DESIGN.md."
+policy:
+  allow_implicit_invocation: true

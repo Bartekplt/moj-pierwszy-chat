@@ -3,7 +3,7 @@ import test from "node:test";
 import { POST } from "../app/api/dashboard/route.ts";
 import { cookieForSession, initializeAuth, mockUsageFetch } from "./supabase-auth-fixture.mjs";
 import { getMonthlyCurrencyRate } from "../lib/server/nbp-rates.ts";
-import { readTravelEvents, travelStreamType } from "../lib/travel-dashboard-stream.ts";
+import { readTravelEvents, travelCardSources, travelDataStatus, travelStreamType } from "../lib/travel-dashboard-stream.ts";
 
 await initializeAuth();
 process.env.SUPABASE_SECRET_KEY = "test-only-supabase-secret";
@@ -19,7 +19,7 @@ const request = (body = query, { authenticated = true, origin = "http://localhos
 const holiday = (date, name, nationalHoliday = true) => ({ date, name, nationalHoliday, subdivisionCodes: null, holidayTypes: ["Public"] });
 
 function mockSources(t, { noCity = false, broken = false, mszDown = false, rateLookupFallback = false, mszResponse, summaryReply,
-  compare = false, compareMissing = false } = {}) {
+  compare = false, compareMissing = false, attempts = [] } = {}) {
   const calls = [];
   t.mock.method(globalThis, "fetch", mockUsageFetch(async (url, options) => {
     const address = new URL(url);
@@ -101,6 +101,8 @@ function mockSources(t, { noCity = false, broken = false, mszDown = false, rateL
       }
       default: return assert.fail(`Nieoczekiwane źródło ${address.hostname}`);
     }
+  }, undefined, (url, method, values) => {
+    if (url.pathname === "/rest/v1/api_usage" && values.endpoint) attempts.push(values.endpoint);
   }));
   return calls;
 }
@@ -118,9 +120,28 @@ test("API podróży wymaga sesji przed odczytem i waliduje formularz oraz pochod
   assert.equal(usageCalls, 2);
 });
 
+test("status podróży odróżnia brak danych, jedno miasto, niepełne źródła i komplet", () => {
+  const unknown = { destination: query, cards: {}, error: "Nie rozpoznano miasta." };
+  const failed = { destination: query, cards: { weather: { blad: "Brak prognozy" } } };
+  const cards = Object.fromEntries(Object.keys(travelCardSources).map((name) => [name, { pobrano: "2026-12-22T12:00:00Z" }]));
+  const city = { destination: query, cards };
+  assert.equal(travelDataStatus([]), "");
+  assert.match(travelDataStatus([unknown, unknown]), /żadnego z miast/);
+  assert.match(travelDataStatus([failed]), /Nie udało się pobrać/);
+  assert.match(travelDataStatus([city, unknown]), /jednego miasta/);
+  assert.match(travelDataStatus([failed, city]), /jednego miasta/);
+  assert.match(travelDataStatus([{ ...city, cards: { time: cards.time } }]), /niepełne/);
+  assert.match(travelDataStatus([city, { ...city, cards: { ...cards, ...failed.cards } }]), /niepełne/);
+  assert.match(travelDataStatus([{ ...city, cards: { ...cards, holidays: { niepelne: true } } }]), /niepełne/);
+  assert.match(travelDataStatus([{ ...city, summary: { missingSources: ["NBP"] } }]), /niepełne/);
+  assert.equal(travelDataStatus([city]), "Dane podróży są gotowe.");
+  assert.equal(travelDataStatus([city, city]), "Dane podróży są gotowe.");
+});
+
 test("porównanie wysyła oba zestawy kart i poleca miasto na podstawie prognozy", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-22T12:00:00Z") });
-  const calls = mockSources(t, { compare: true });
+  const attempts = [];
+  const calls = mockSources(t, { compare: true, attempts });
   const response = await POST(request({ ...query, compareCity: "Osaka" }, { accept: travelStreamType }));
   assert.equal(response.status, 200);
   const events = [];
@@ -130,6 +151,7 @@ test("porównanie wysyła oba zestawy kart i poleca miasto na podstawie prognozy
   assert.equal(events.filter(({ type, cityIndex }) => type === "cards" && cityIndex === 0).length, 6);
   assert.equal(events.filter(({ type, cityIndex }) => type === "cards" && cityIndex === 1).length, 6);
   assert.equal(calls.filter(({ hostname }) => hostname === "openrouter.ai").length, 1);
+  assert.deepEqual(attempts, []);
   assert.deepEqual(events.at(-1), { type: "recommendation", recommendation: {
     cityIndex: 1, reasons: ["Prognozowana szansa opadów: Tokio — 75%, Osaka — 20%."],
   } });
@@ -137,7 +159,8 @@ test("porównanie wysyła oba zestawy kart i poleca miasto na podstawie prognozy
 
 test("błędne drugie miasto nie usuwa kart pierwszego ani nie wymusza rekomendacji", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-22T12:00:00Z") });
-  const calls = mockSources(t, { compare: true, compareMissing: true });
+  const attempts = [];
+  const calls = mockSources(t, { compare: true, compareMissing: true, attempts });
   const response = await POST(request({ ...query, compareCity: "Osaka" }, { accept: travelStreamType }));
   const events = [];
   await readTravelEvents(response.body, (event) => events.push(event));
@@ -145,6 +168,7 @@ test("błędne drugie miasto nie usuwa kart pierwszego ani nie wymusza rekomenda
   assert.equal(events.filter(({ type, cityIndex }) => type === "cards" && cityIndex === 0).length, 6);
   assert.equal(calls.filter(({ hostname }) => hostname === "openrouter.ai").length, 0);
   assert.equal(events.at(-1).recommendation.cityIndex, null);
+  assert.deepEqual(attempts, ["no-model:dashboard"]);
 });
 
 test("panel pobiera sześć kart, liczy różnicę czasu, zwraca podsumowanie i odświeża dane", async (t) => {
@@ -217,9 +241,11 @@ test("podsumowanie zachowuje pełne zdania, a usuwa urwany fragment odpowiedzi",
 });
 
 test("nieznane miasto kończy zapytanie bez modelu", async (t) => {
-  const calls = mockSources(t, { noCity: true });
+  const attempts = [];
+  const calls = mockSources(t, { noCity: true, attempts });
   const response = await POST(request());
   assert.equal(response.status, 422);
+  assert.deepEqual(attempts, ["no-model:dashboard"]);
   assert.match((await response.json()).error, /Nie znaleziono takiego miasta/);
   assert.equal(calls.length, 1);
 });

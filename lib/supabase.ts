@@ -209,18 +209,24 @@ export async function matchKnowledgeChunks(db: UserDatabase, embedding: number[]
     ({ chunkId: id, documentId: document_id, title, content, similarity }));
 }
 
-export async function fillMissingKnowledgeEmbeddings(db: UserDatabase, embed: (values: string[]) => Promise<number[][]>, signal: AbortSignal) {
+export async function fillMissingKnowledgeEmbeddings(
+  db: UserDatabase, embed: (values: string[]) => Promise<number[][]>, signal: AbortSignal, canEmbed: (text: string) => boolean,
+) {
   const querySignal = () => AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
-
+  let after: string | undefined;
   while (true) {
     signal.throwIfAborted();
-    const { data: missing, error, status } = await db.from("chunks").select("id::text, content")
-      .is("embedding", null).order("id").limit(48).abortSignal(querySignal());
+    const query = db.from("chunks").select("id::text, content").is("embedding", null).order("id").limit(48);
+    const { data, error, status } = await (after ? query.gt("id", after) : query).abortSignal(querySignal());
     if (error) {
       logDatabaseError("list_missing_knowledge_embeddings", status, error);
       throw new Error("Nie udało się odczytać fragmentów bez embeddingów");
     }
-    if (missing.length === 0) return;
+    if (data.length === 0) return;
+    // Pominięte fragmenty nadal mają puste pole. Przejdź do kolejnej partii także wtedy, gdy odpadła cała strona.
+    after = data[data.length - 1].id;
+    const missing = data.filter(row => canEmbed(row.content));
+    if (missing.length === 0) continue;
 
     const embeddings = await embed(missing.map(({ content }) => content));
     for (let offset = 0; offset < missing.length; offset += 8) {
@@ -527,7 +533,10 @@ export async function prepareChatConversation(db: UserDatabase, chatKey: string,
   return data;
 }
 
-export async function saveChatTurn(db: UserDatabase, conversation: ConversationRef, user: ChatMessage, assistant: ChatMessage, meter: UsageMeter) {
+export async function saveChatTurn(
+  db: UserDatabase, conversation: ConversationRef, user: ChatMessage, assistant: ChatMessage,
+  meter: UsageMeter, options?: { localNote: true },
+) {
   const userContent = messageContent(user);
   const assistantContent = messageContent(assistant);
   if (!assistantContent) return false;
@@ -562,7 +571,7 @@ export async function saveChatTurn(db: UserDatabase, conversation: ConversationR
     ], { defaultToNull: false }).abortSignal(signal);
     if (!error) {
       if (!last && conversation.title === null) {
-        const title = await generateConversationTitle(userContent, assistantContent, meter);
+        const title = options?.localNote ? "Notatka ze sklepu" : await generateConversationTitle(userContent, assistantContent, meter);
         const result = await db.from("conversations").update({ title })
           .eq("id", conversation.id).is("title", null).abortSignal(AbortSignal.timeout(8_000));
         if (result.error) logDatabaseError("title_conversation", result.status, result.error);
@@ -574,7 +583,7 @@ export async function saveChatTurn(db: UserDatabase, conversation: ConversationR
       throw new Error("Nie udało się zapisać wiadomości");
     }
   }
-  return false;
+  throw new Error("Nie udało się zapisać wiadomości");
 }
 
 export async function deleteConversation(db: UserDatabase, conversationId: string) {

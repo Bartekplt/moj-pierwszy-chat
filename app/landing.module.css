@@ -1,0 +1,260 @@
+.page {
+  color: var(--ink);
+  background: var(--paper);
+  overflow: clip;
+}
+.wrap {width: min(86%,1160px); margin: auto; position: relative}
+.page :is(h1,h2,h3,p,ul,ol) {margin: 0}
+.page a {text-decoration: none; color: inherit; font-weight: 600; display: inline-flex; align-items: center}
+.page :is(header,footer,nav) {display: flex; align-items: center; justify-content: space-between; gap: var(--space-8)}
+.page :is(header,footer) {padding-block: var(--space-6)}
+.page :is(header,footer) a {min-height: var(--touch-target); min-width: var(--touch-target)}
+.page nav {font-size: 15px}
+.headerActions {display: flex; align-items: center; gap: var(--space-4)}
+.page header {gap: var(--space-4)}
+.page header a {white-space: nowrap}
+@media(max-width: 1050px) { .page header nav {gap: var(--space-4)} }
+@media(max-width: 930px) { .page header nav {display: none} }
+@media(max-width: 500px) {
+  .page header.wrap {width: calc(100% - 2 * var(--page-gutter)); gap: var(--space-1); flex-wrap: wrap}
+  .page header .logo {font-size: 1.25rem; gap: var(--space-1)}
+  .page header .logo svg {width: 32px}
+  .page header .login {padding: var(--space-2); font-size: var(--text-small)}
+  .headerActions {gap: var(--space-1)}
+}
+.page .logo {font-size: 30px; font-weight: 800; letter-spacing: -.006em; gap: var(--space-2); color: var(--ink)}
+.login,.start {border-radius: 40px; padding: var(--space-3) var(--space-6); border:1px solid var(--accent)}
+.page .start {background: var(--accent); color: var(--on-accent); padding: var(--space-4) 27px; gap: var(--space-6); font-size: var(--text-lead); box-shadow:0 6px 16px var(--shade)}
+.page a:hover {color: var(--accent)}
+.page .start:hover,.page .login:hover {background: var(--accent-hover); color: var(--on-accent)}
+.actions {display: flex; gap: var(--space-4); flex-wrap: wrap}
+.end .actions {justify-content: center}
+.page .start, .watch {justify-content: center}
+.watch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5);
+  border-radius: 40px;
+  font-size: var(--text-body);
+}
+.watch svg {color: var(--accent)}
+@container (max-width: 540px) {
+  .actions {gap: var(--space-3)}
+  .page .start, .watch {padding: var(--space-3) var(--space-4); font-size: var(--text-body); gap: var(--space-2)}
+}
+@container (max-width: 465px) {
+  .actions {flex-direction: column; width: min(100%, 340px)}
+  .end .actions {margin-inline: auto}
+}
+
+:root:has(.reelDialog[open]) {overflow: hidden}
+.reelDialog {
+  width: min(480px, 100vw - 32px, 56.25dvh - 48px);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: none;
+  border-radius: var(--panel-radius);
+  box-shadow: var(--shadow);
+  background: transparent;
+  overflow: visible;
+}
+.reelDialog::backdrop {
+  color-scheme: only light;
+  background: color-mix(in srgb, var(--ink, CanvasText) 76%, transparent);
+  backdrop-filter: blur(5px);
+}
+.reelBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  border-radius: var(--panel-radius) var(--panel-radius) 0 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--text-body);
+  font-weight: 650;
+}
+.close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--ink);
+  background: var(--surface-soft);
+}
+.close:enabled:hover {color: var(--accent-ink); background: var(--accent-soft)}
+.reelBox {
+  color-scheme: only light;
+  container-type: inline-size;
+  aspect-ratio: 9/16;
+  border-radius: 0 0 var(--panel-radius) var(--panel-radius);
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--paper);
+}
+@container (max-width: 290px) {
+  .reelBox .start {min-height: 44px; padding: var(--space-2) var(--space-3); font-size: clamp(var(--text-caption), 7cqw, var(--text-body))}
+  .reelBox .start svg {display: none}
+}
+.loading {display: grid; height: 100%; place-items: center}
+@media (max-height: 480px) {
+  .reelDialog {width: min(100vw - 132px, 56.25dvh - 16px)}
+  .reelBar {position: absolute; left: calc(100% + var(--space-3)); top: 0; padding: 0; border: 0; border-radius: 50%}
+  .reelBar span {display: none}
+  .reelBox {border-radius: var(--panel-radius)}
+  .close:focus-visible {outline-color: var(--surface)}
+}
+
+.sky {
+  background: radial-gradient(ellipse at 86% 44%,var(--peach),transparent 37%),
+    radial-gradient(ellipse at 67% 71%,var(--lilac),transparent 34%),var(--paper);
+  border-bottom: 1px solid var(--line);
+  position: relative;
+}
+.sky:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(var(--dots) 1px, transparent 1.3px) center / 20px 20px;
+  mask-image: radial-gradient(ellipse 42% 60% at 82% 55%,black,transparent);
+}
+.icons {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--ink);
+}
+.icons svg {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 24px var(--shade);
+  position: absolute;
+  width: 72px;
+  height: 72px;
+  padding: 18px;
+  border-radius: 21px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.icons svg:first-child {top: -52px; right: 12%; rotate: 12deg; color: var(--accent)}
+.icons svg:nth-child(2) {top: 37%; left: -44px; rotate: -12deg}
+.icons svg:last-child {bottom: -39px; right: -24px; rotate: 9deg; color: var(--accent)}
+.hero {display: grid; grid-template-columns: 52% 43%; gap: 5%; align-items: center; padding:clamp(70px,7vw,110px) 0 clamp(98px,10vw,155px)}
+.label {display: flex; align-items: center; gap: var(--space-3); font-size: var(--text-caption); font-weight: 750; color: var(--accent); letter-spacing: .14em; text-transform: uppercase}
+.label:before {content: ""; width: 36px; height: 2px; background: currentColor}
+.hero > div {container-type: inline-size}
+.page h1 {font-size: 11.9cqw; letter-spacing: 0; word-spacing: .035em; line-height: 1.06; margin: var(--space-6) 0; font-weight: 720}
+.page h1 span, .page h1 em {display: block}
+.page h1 em { font-style: normal; color: var(--accent)}
+.page p,.steps li {font-size: clamp(17px,1.45vw,21px); color: var(--muted); text-wrap: pretty}
+.hero > div p {max-width: 490px; margin-bottom: var(--space-8); text-wrap: balance}
+.demo {position: relative; background: var(--surface); border-radius: 28px; padding: var(--space-8); box-shadow: 0 26px 65px var(--shade),0 6px 14px var(--shade); width: min(100%,456px); justify-self: center}
+.demoHeader {display: flex; align-items: center; gap: var(--space-3); font-weight: 750; font-size: 22px; border-bottom: 1px solid var(--line); padding-bottom: var(--space-4)}
+.demo small {margin-left: auto; font-size: var(--text-small); color: var(--muted); font-weight: 550; background: var(--canvas); padding: var(--space-1) var(--space-3); border-radius: 20px}
+.demo :is(.ask,.reply) {padding: var(--space-4) var(--space-5); font-size: 17px; margin: var(--space-6) 0 0; width: fit-content; max-width: 91%; color: var(--ink); border-radius: 19px; line-height: 1.52}
+.demo .ask {--start: 120ms; background: var(--accent); color: var(--on-accent); margin-left: auto; border-bottom-right-radius: 4px}
+.demo .reply {--start: 1200ms; background: var(--surface-soft); border-bottom-left-radius: 4px}
+.reply p {font: inherit; color: inherit}
+.thresholds {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-3);
+  font-variant-numeric: tabular-nums;
+}
+.thresholds dt {font-size: var(--text-caption); color: var(--muted)}
+.thresholds dd {margin: 0; font-size: var(--text-body); font-weight: 700}
+@media(max-width: 359px) {
+  .page header .logo span {position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden}
+  .thresholds dd {font-size: var(--text-small)}
+}
+.reader {position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden}
+.page section {padding-block: clamp(68px,8vw,130px)}
+.page h2 {font-size: clamp(38px,4vw,62px); letter-spacing: -.006em; line-height: 1.08; text-wrap: balance}
+.page h3 {font-size: clamp(22px,2vw,30px); letter-spacing: -.015em}
+.problem,.cases>div {display: grid; grid-template-columns: 1fr 1fr; gap: 8%; align-items: center}
+.features {background: var(--accent-soft); --dx: -26px}
+.features h2,.steps h2,.faq h2 {margin-bottom: 48px}
+.features article {border-top: 1px solid var(--accent-line); display: grid; grid-template-columns: 70px 1fr 1.15fr; align-items: center; gap: var(--space-6); padding:var(--space-8) 0}
+.features svg {color: var(--accent)}
+.steps {text-align: center; --dy: 40px}
+.steps ol {list-style: none; padding: 0; display: grid; grid-template-columns: repeat(3,1fr); gap: var(--space-10); counter-reset: item}
+.steps li {counter-increment: item}
+.steps li:before {content: counter(item); display: grid; place-items: center; width: 56px; height: 56px; background: var(--peach); color: var(--ink); border-radius: 50%; margin: 0 auto var(--space-6); font-size: 24px; font-weight: 700}
+.steps li span {display: inline-block}
+.steps h3 {margin-bottom: var(--space-3); color: var(--ink)}
+.cases {background: var(--ink); color: var(--paper); --dx: 24px}
+.cases ul {list-style: none; padding: 0}
+.cases li {display: grid; grid-template-columns: 3.2em 1fr; gap: var(--space-4); padding: var(--space-4) 0; font-size: 20px}
+.cases time { font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: .02em}
+.cases li + li {border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent)}
+.page .faq {max-width: 830px; --dy: 14px}
+.faq details {border-top:1px solid var(--line)}
+.faq summary {cursor: pointer; font-size: clamp(18px,2vw,23px); font-weight: 650; letter-spacing: -.012em; padding: var(--space-6) 0; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4)}
+.faq summary::-webkit-details-marker {display: none}
+.faq summary:after {content: "+"; font-size: 28px; font-weight: 400}
+.faq details[open] summary:after {content: "−"}
+.faq p {padding-bottom: var(--space-6)}
+.end {container-type: inline-size; text-align: center; background: linear-gradient(var(--paper),var(--accent-soft)); --dy: 28px}
+.end h2 {width: min(90%, 19ch); margin: 0 auto var(--space-8)}
+@keyframes enter {from {opacity: 0; transform: translate(var(--dx,0),var(--dy,24px))} to {opacity: 1; transform: none}}
+@keyframes type {from {opacity: 0} to {opacity: 1}}
+@media (prefers-reduced-motion:no-preference) {
+  .demo p span span {animation:type .12s both}
+  .demo .reply {animation: enter .35s 1s both; --dy: 8px}
+  .thresholds {animation: enter .35s 2.8s both; --dy: 6px}
+  .page :is(a,.watch,article,li,summary) {transition:transform .23s}
+  .page :is(a,.watch,article,li):hover {transform: translateY(-3px)}
+  .page summary:hover {transform: translateX(4px)}
+  .page :is(a,.watch,article,li,summary):active {transform: translateY(2px)}
+  @supports (animation-timeline:view()) {
+    .page section {animation: enter linear both; animation-timeline: view(); animation-range:entry 0% entry 24%}
+    .page section:focus-within {animation: none}
+  }
+}
+@media(max-width:950px){
+  .wrap {width: 90%}
+  .hero {grid-template-columns: 49% 47%; gap: 4%}
+  .demo {padding: var(--space-5)}
+  .icons svg {width: 50px; height: 50px; padding: var(--space-3); border-radius: 15px}
+  .icons svg:nth-child(2) {top: -32px; left: 12%}
+  .icons svg:first-child {top: -32px}
+  .icons svg:last-child {bottom: -30px; right: 5%}
+  .demo :is(.ask,.reply) {font-size: var(--text-body)}
+}
+@media(max-width:760px){
+  .cases, .features { --dx: 0px; --dy: 14px; }
+  .page nav {display: none}
+  .page :is(header,footer) {padding-block: var(--space-4); gap: var(--space-3)}
+  .page .logo {font-size: 25px; gap: var(--space-1)}
+  .logo svg {width: 36px}
+  .login {padding: var(--space-2) var(--space-4); font-size: 15px}
+  .hero,.problem,.cases>div,.steps ol {grid-template-columns: 100%; gap: var(--space-8)}
+  .hero {padding: var(--space-5) 0 64px; max-width: 500px; gap: 52px}
+  .page h1 {margin:var(--space-4) 0}
+  .hero>div p {margin-bottom: var(--space-5)}
+  .sky {background: radial-gradient(ellipse at 88% 73%,var(--peach),transparent 40%),linear-gradient(var(--paper) 50%,var(--lilac))}
+  .sky:before {mask-image: linear-gradient(transparent 44%,black)}
+  .demo {border-radius: 22px}
+  .demo :is(.ask,.reply) {padding: var(--space-3) var(--space-4); margin-top: var(--space-4); max-width: 96%}
+  .demoHeader {padding-bottom: var(--space-3)}
+  .features article {grid-template-columns: 40px 1fr; gap: var(--space-4); padding:var(--space-6) 0}
+  .features svg {width: 36px}
+  .features p {grid-column: 1/-1}
+  .steps li {max-width: 340px; margin: auto}
+  .steps li:before {margin-bottom: var(--space-3)}
+  .cases li {font-size: var(--text-lead); gap: var(--space-3)}
+  .end {padding-inline: 5%}
+}

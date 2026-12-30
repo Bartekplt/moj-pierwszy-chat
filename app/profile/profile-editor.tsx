@@ -1,22 +1,35 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState, useTransition, type FormEvent } from "react";
+import { useRef, useState, useTransition, type FormEvent } from "react";
+import { profileAnswerError } from "../../lib/profile-onboarding.ts";
 import type { ProfileEdit } from "../../lib/server/user-profile";
 
 type Preference = { key: string; label: string; value: string; stored: boolean; placeholder?: string };
+type Feedback = { row: string; text: string; error?: boolean; invalid?: boolean };
+
+function withoutDraft(drafts: Record<string, string>, row: string) {
+  const next = { ...drafts };
+  delete next[row];
+  return next;
+}
 
 export default function ProfileEditor({ name, preferences }: { name: string; preferences: Preference[] }) {
   const router = useRouter();
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [feedback, setFeedback] = useState<Feedback>();
   const [saving, setSaving] = useState(false);
   const [refreshing, startTransition] = useTransition();
-  const [feedback, setFeedback] = useState<{ text: string; error?: true }>();
+  const submitting = useRef(false);
   const pending = saving || refreshing;
+  const hasSaved = !!name || preferences.some(({ stored }) => stored);
 
-  async function submit(edit: ProfileEdit | null) {
-    if (pending) return;
+  async function submit(row: string, edit: ProfileEdit | null) {
+    if (pending || submitting.current) return;
+    submitting.current = true;
     setSaving(true);
-    setFeedback(undefined);
+    setFeedback({ row, text: edit?.value ? "Zapisuję…" : "Usuwam…" });
+    const failure = edit ? "Nie udało się zmienić profilu. Spróbuj ponownie." : "Nie udało się wyczyścić profilu. Spróbuj ponownie.";
     try {
       const response = await fetch("/api/profile", edit ? {
         method: "PATCH",
@@ -28,60 +41,102 @@ export default function ProfileEditor({ name, preferences }: { name: string; pre
         return;
       }
       if (!response.ok) {
-        const { error } = await response.json();
-        setFeedback({ text: typeof error === "string" ? error : "Nie udało się zmienić profilu.", error: true });
+        const invalid = response.status === 422;
+        const text = invalid ? "Wpisz krótką odpowiedź bez poufnych danych."
+          : response.status === 409 ? "Profil się zmienił. Odśwież stronę i spróbuj ponownie." : failure;
+        setFeedback({ row, text, error: true, invalid });
         return;
       }
-      setFeedback({ text: !edit ? "Wyczyszczono profil." : edit.value === null ? "Usunięto z profilu." : "Zapisano zmianę." });
-      startTransition(() => router.refresh());
+      startTransition(() => {
+        router.refresh();
+        setDrafts(previous => edit ? withoutDraft(previous, row) : {});
+        setFeedback({ row, text: !edit ? "Wyczyszczono profil." : edit.value === null ? "Usunięto z profilu." : "Zapisano." });
+      });
     } catch {
-      setFeedback({ text: "Nie udało się zmienić profilu. Spróbuj ponownie.", error: true });
+      setFeedback({ row, text: failure, error: true });
     } finally {
+      submitting.current = false;
       setSaving(false);
     }
   }
 
-  function save(event: FormEvent<HTMLFormElement>, preference?: Preference) {
-    event.preventDefault();
-    const value = new FormData(event.currentTarget).get("value");
-    if (typeof value !== "string") return;
-    void submit(preference ? { field: "preference", key: preference.key, value } : { field: "name", value });
+  function message(row: string, id?: string) {
+    if (feedback?.row !== row) return null;
+    return <p id={id} className={feedback.error ? "error" : "status"} role={feedback.error ? "alert" : "status"}>
+      {feedback.text}
+    </p>;
   }
 
-  function remove(preference?: Preference) {
-    const question = preference ? `Usunąć z profilu fakt „${preference.label}”?` : "Usunąć imię z profilu?";
-    if (pending || !window.confirm(question)) return;
-    void submit(preference ? { field: "preference", key: preference.key, value: null } : { field: "name", value: null });
+  function field(preference?: Preference, index = 0) {
+    const row = preference ? `preference:${preference.key}` : "name";
+    const id = preference ? `profile-pref-${index}` : "profile-name";
+    const label = preference?.label ?? "Imię";
+    const stored = preference?.stored ?? !!name;
+    const original = preference?.value ?? name;
+    const value = drafts[row] ?? original;
+    const changed = value !== original;
+    const showSave = changed && Boolean(value.trim());
+    const fieldError = changed ? profileAnswerError(value, preference?.key) : undefined;
+    const canSave = showSave && !fieldError && !pending;
+    const current = feedback?.row === row;
+
+    function change(next: string) {
+      setDrafts(previous => next === original ? withoutDraft(previous, row) : { ...previous, [row]: next });
+      if (current) setFeedback(undefined);
+    }
+
+    function save(event: FormEvent<HTMLFormElement>) {
+      event.preventDefault();
+      if (!canSave) return;
+      void submit(row, preference ? { field: "preference", key: preference.key, value } : { field: "name", value });
+    }
+
+    function remove() {
+      const question = preference ? `Usunąć z profilu informację „${label}”?` : "Usunąć imię z profilu?";
+      if (pending || !window.confirm(question)) return;
+      void submit(row, preference ? { field: "preference", key: preference.key, value: null } : { field: "name", value: null });
+    }
+
+    return (
+      <form className="profile-row" key={row} onSubmit={save} aria-busy={pending && current}>
+        <div className="profile-heading">
+          <label htmlFor={id}>{label}</label>
+          {stored && !showSave && !fieldError && <button className="secondary profile-remove" type="button" disabled={pending}
+            aria-label={`Usuń: ${label}`} onClick={remove}>Usuń</button>}
+        </div>
+        <input id={id} name="value" value={value} onChange={event => change(event.target.value)}
+          aria-describedby={fieldError || current ? `${id}-feedback` : undefined}
+          aria-invalid={Boolean(fieldError || (current && feedback.invalid))}
+          placeholder={preference ? preference.placeholder : "Dodaj imię"}
+          autoComplete={preference ? "off" : "given-name"} required disabled={pending} />
+        {fieldError ? <p id={`${id}-feedback`} className="error" role="alert">{fieldError}</p> : message(row, `${id}-feedback`)}
+        {changed && <div className="profile-actions">
+          {showSave && <button type="submit" disabled={!canSave} aria-label={`Zapisz: ${label}`}>Zapisz</button>}
+          <button type="button" className="secondary" disabled={pending} aria-label={`Cofnij zmianę: ${label}`}
+            onClick={() => {
+              change(original);
+              document.getElementById(id)?.focus();
+            }}>Cofnij</button>
+        </div>}
+      </form>
+    );
   }
+
+  const removedRow = feedback && feedback.row.startsWith("preference:") &&
+    !preferences.some(item => feedback.row === `preference:${item.key}`) ? feedback.row : null;
 
   return (
-    <section className="analysis-panel profile-panel" aria-label="Zapamiętane informacje" aria-busy={pending}>
-      <form className="profile-row" onSubmit={save} key={name}>
-        <label><span>Imię</span><input name="value" defaultValue={name} placeholder="Dodaj imię"
-          maxLength={49} autoComplete="given-name" required disabled={pending} /></label>
-        <div className="profile-actions">
-          <button type="submit" disabled={pending}>Zapisz imię</button>
-          {name && <button className="secondary" type="button" disabled={pending} onClick={() => remove()}>Usuń imię</button>}
-        </div>
-      </form>
+    <section className="analysis-panel profile-panel" aria-label="Zapamiętane informacje">
+      {field()}
       <h2>Preferencje</h2>
-      {preferences.map((preference) => (
-        <form className="profile-row" key={JSON.stringify([preference.key, preference.value])} onSubmit={(event) => save(event, preference)}>
-          <label><span>{preference.label}</span><input name="value" defaultValue={preference.value} placeholder={preference.placeholder}
-            maxLength={90} autoComplete="off" required disabled={pending} /></label>
-          <div className="profile-actions">
-            <button type="submit" disabled={pending} aria-label={`Zapisz: ${preference.label}`}>Zapisz</button>
-            {preference.stored && <button className="secondary" type="button" disabled={pending} aria-label={`Usuń: ${preference.label}`}
-              onClick={() => remove(preference)}>Usuń</button>}
-          </div>
-        </form>
-      ))}
-      <div className="profile-actions profile-clear">
-        <button className="secondary" type="button" disabled={pending || (!name && !preferences.some(({ stored }) => stored))} onClick={() => {
-          if (window.confirm("Wyczyścić cały profil? Imię i wszystkie preferencje zostaną usunięte z pamięci agenta.")) void submit(null);
+      {preferences.map(field)}
+      {removedRow && message(removedRow)}
+      {hasSaved && <div className="profile-clear">
+        <button className="secondary" type="button" disabled={pending} onClick={() => {
+          if (window.confirm("Wyczyścić cały profil? Usuniesz imię, wszystkie preferencje i niezapisane zmiany.")) void submit("clear", null);
         }}>Wyczyść profil</button>
-      </div>
-      {feedback && <p className={feedback.error ? "error" : "status"} role={feedback.error ? "alert" : "status"}>{feedback.text}</p>}
+      </div>}
+      {message("clear")}
     </section>
   );
 }

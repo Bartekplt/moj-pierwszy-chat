@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { czas, getCurrentTime, kalkulator } from "../lib/server/chat-tools.ts";
 import { createNotesTool } from "../lib/server/notes-tool.ts";
+import { confirmMemory, createMemoryPreview } from "../lib/server/memory-confirmation.ts";
 import { pogoda, swieta, waluty, wikipedia } from "../lib/server/public-data-tools.ts";
 import { oswiadczeniaZdrowotneUE } from "../lib/server/health-claims-tool.ts";
 import { randomUUID } from "node:crypto";
 import { requestUser } from "../lib/server/auth.ts";
-import { authKey, authUrl, cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
+import { authKey, authUrl, authUserResponse, cookieForSession, initializeAuth } from "./supabase-auth-fixture.mjs";
 
 const execute = (tool, input) => tool.execute(tool.inputSchema.parse(input), { toolCallId: "test", messages: [] });
 
@@ -41,6 +42,7 @@ test("notatki są zapisywane z sesją konta i dostępne po ponownym zalogowaniu"
   t.mock.method(globalThis, "fetch", async (url, options) => {
     const address = new URL(url);
     assert.equal(address.origin, authUrl);
+    if (address.pathname === "/auth/v1/user") return authUserResponse(options);
     assert.equal(address.pathname, "/rest/v1/notes");
     const headers = new Headers(options.headers);
     assert.equal(headers.get("apikey"), authKey);
@@ -58,14 +60,26 @@ test("notatki są zapisywane z sesją konta i dostępne po ponownym zalogowaniu"
     assert.equal(address.searchParams.get("limit"), "20");
     return Response.json(notes.filter((row) => row.user_id === sub));
   });
-  const forSession = async (options) => createNotesTool(await requestUser(new Request(authUrl, {
-    headers: { Cookie: cookieForSession(options) },
-  })));
-  const tool = await forSession();
+  const auth = options => requestUser(new Request(authUrl, { headers: { Cookie: cookieForSession(options) } }));
+  const current = await auth();
+  let preview;
+  const permissions = { allowRead: true, propose(text) {
+    preview = createMemoryPreview(current.session, { kind: "note", text });
+    return true;
+  } };
+  const forSession = async options => createNotesTool(await auth(options), permissions);
+  const tool = createNotesTool(current, permissions);
   assert.equal(tool.inputSchema.safeParse({ operacja: "zapisz" }).success, false);
   assert.equal(tool.inputSchema.safeParse({ operacja: "pokaz", tresc: "nadmiar" }).success, false);
   assert.equal(tool.inputSchema.safeParse({ operacja: "pokaz", user_id: randomUUID() }).success, false);
-  assert.equal((await execute(tool, { operacja: "zapisz", tresc: "  Sprawdzić stan.  " })).zapisano, true);
+  assert.equal((await execute(tool, { operacja: "zapisz", tresc: "  Sprawdzić stan.  " })).doPotwierdzenia, true);
+  assert.equal(notes.length, 0);
+  const confirm = (account, proposal) => confirmMemory(account, { mode: "confirm-memory", preview: proposal }, new AbortController().signal);
+  assert.equal((await confirm(await auth({ userId: randomUUID() }), preview)).status, 409);
+  assert.equal((await confirm(current, { ...preview, draft: { kind: "note", text: "Inna treść" } })).status, 409);
+  assert.equal(notes.length, 0);
+  assert.equal((await confirm(current, preview)).status, 204);
+  assert.equal(notes.length, 1);
   assert.deepEqual((await execute(await forSession(), { operacja: "pokaz" })).notatki,
     [{ tresc: "Sprawdzić stan.", zapisano: createdAt }]);
   assert.deepEqual((await execute(await forSession({ userId: randomUUID() }), { operacja: "pokaz" })).notatki, []);

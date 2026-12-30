@@ -4,7 +4,7 @@ import TravelDashboard from "./travel-dashboard";
 
 export const dynamic = "force-dynamic";
 
-export const metadata = { title: "Asystent podróży | Mój chatbot" };
+export const metadata = { title: "Asystent podróży | Boguś" };
 
 export default async function DashboardPage() {
   await requirePageSession("/dashboard");

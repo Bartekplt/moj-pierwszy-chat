@@ -4,16 +4,25 @@ import { chatSecurityEvents } from "./chat-security-events.ts";
 import { canManageKnowledge } from "./admin.ts";
 import type { AuthSession } from "./auth.ts";
 
-const securityKinds = [
+export const blockedKinds = [
   "odrzucone wejście", "odrzucony dokument", "zatrzymana odpowiedź",
   "limit godzinowy", "limit dzienny", "brak dostępu",
+] as const;
+export const attemptKinds = [
+  ...blockedKinds,
   ...Object.values(chatSecurityEvents).map(({ kind }) => kind),
+] as const;
+const securityKinds = [
+  ...attemptKinds, "blokada konta", "odblokowanie konta", "zmiana w toku", "niepotwierdzona zmiana",
 ] as const;
 type SecurityKind = typeof securityKinds[number];
 type SecurityEvent = {
   user_id: string | null; user_email: string | null; kind: SecurityKind; reason: string;
 };
 type UsageRow = {
+  reserved_tokens: number;
+  endpoint: string;
+  created_at: string;
   id: string; user_id: string; model: string | null; input_tokens: number; output_tokens: number;
 };
 
@@ -21,16 +30,40 @@ type SecurityDatabase = {
   public: {
     Tables: {
       api_usage: { Row: UsageRow; Insert: Record<never, never>;
-        Update: Partial<Pick<UsageRow, "model" | "input_tokens" | "output_tokens">>; Relationships: [] };
+        Update: Partial<Pick<UsageRow, "endpoint" | "model" | "input_tokens" | "output_tokens" | "reserved_tokens">>; Relationships: [] };
       security_events: {
-        Row: SecurityEvent;
+        Row: SecurityEvent & { id: string; created_at: string };
         Insert: Pick<SecurityEvent, "kind" | "reason"> & Partial<Pick<SecurityEvent, "user_id" | "user_email">>;
-        Update: Record<never, never>;
+        Update: Pick<SecurityEvent, "kind">;
         Relationships: [];
+      };
+      // Jedynie daty i właściciele do liczenia rozmów. Bez tytułów i wiadomości.
+      conversations: {
+        Row: { user_id: string | null; created_at: string };
+        Insert: never; Update: never; Relationships: [];
+      };
+      messages: {
+        Row: { user_id: string | null; created_at: string; role: "user" | "assistant" };
+        Insert: never; Update: never; Relationships: [];
+      };
+      mission_runs: {
+        Row: { inventory_result_at: string | null };
+        Insert: never; Update: never; Relationships: [];
+      };
+      briefings: {
+        Row: { created_at: string; trigger_type: string; status: string };
+        Insert: never; Update: never; Relationships: [];
       };
     };
     Views: Record<never, never>;
     Functions: {
+      reserve_provider_budget: {
+        Args: {
+          p_usage_id: string | null; p_user_id: string | null; p_daily_limit: number | null;
+          p_tokens: number; p_kind: string; p_project_limit: number; p_kind_limit: number;
+        };
+        Returns: unknown;
+      };
       reserve_metered_api_usage: {
         Args: {
           p_user_id: string; p_user_email: string | null; p_endpoint: string; p_model: string | null;

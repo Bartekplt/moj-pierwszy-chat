@@ -1,0 +1,298 @@
+.viewer { --toolbar: calc(60px + env(safe-area-inset-top)); }
+.viewer header {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-4);
+  font-weight: 650;
+  font-size: var(--text-small);
+  height: var(--toolbar);
+  padding-top: env(safe-area-inset-top);
+}
+.viewer .page { background: transparent; }
+.viewer h1 { margin: 0; font-size: var(--text-body); font-weight: 700; }
+.viewer .player { height: calc(100dvh - var(--toolbar)); }
+.viewer .frame { width: min(100vw, (100dvh - var(--toolbar)) * .5625); }
+
+.page {
+  color-scheme: only light;
+  color: var(--ink);
+  background: var(--page-glow);
+  position: relative;
+}
+
+.transcript {
+  margin: 0;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.player {
+  margin: 0;
+  border: none;
+  padding: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  display: grid;
+  place-items: center;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.player, .player:enabled:hover {
+  color: inherit;
+  background: transparent;
+}
+
+.frame {
+  display: block;
+  width: min(100vw, 56.25vh);
+  width: min(100vw, 56.25dvh);
+  aspect-ratio: 9/16;
+  container-type: inline-size;
+  isolation: isolate;
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 0 70px var(--shade);
+  background: var(--paper);
+}
+
+dialog .player { height: auto; min-height: 0 }
+dialog .frame { width: 100%; box-shadow: none }
+
+.player:focus-visible { outline: none }
+.player:focus-visible .frame { outline: 3px solid var(--focus); outline-offset: -3px }
+.film, .shot, .finale, .film::before, .film::after { position: absolute; inset: 0 }
+.film::before, .film::after { content: ""; z-index: -1 }
+.film::before {
+  inset: -10%;
+  background: radial-gradient(ellipse 52% 32% at 82% 68%, var(--peach), transparent),
+              radial-gradient(ellipse 65% 35% at 28% 78%, var(--lilac), transparent);
+  animation: glow var(--duration) ease-in-out both;
+}
+.film::after {
+  background: radial-gradient(var(--dots) .24cqw, transparent .32cqw) center / 4.5cqw 4.5cqw;
+  mask-image: radial-gradient(ellipse 85% 34% at 50% 70%, black, transparent);
+}
+
+.header {
+  position: absolute;
+  inset: 8% 8% auto;
+  display: flex;
+  align-items: center;
+  animation: leave .2s ease-in calc(var(--outro) - .2s) forwards;
+}
+
+.brand, .lockup { display: flex; align-items: center }
+.brand { font-size: 7cqw; font-weight: 800; letter-spacing: -.01em; gap: 1.5cqw }
+.brand svg { width: 10cqw; height: auto }
+.label, .time {
+  position: absolute;
+  top: 8%;
+  height: 10.85cqw;
+  right: 8%;
+  display: flex;
+  align-items: center;
+  color: var(--accent);
+}
+.time {
+  min-width: 28cqw;
+  justify-content: center;
+  font-size: 5.2cqw;
+  font-weight: 750;
+  gap: 1.8cqw;
+  padding-inline: 3.2cqw;
+  border-radius: 6cqw;
+  background: var(--accent-soft);
+  --y: 2cqw;
+  animation: enter .32s ease-out var(--start) both;
+}
+.time svg { width: 5.3cqw }
+.label {
+  font-size: 2.85cqw;
+  letter-spacing: .13em;
+  font-weight: 750;
+  text-transform: uppercase;
+  gap: 2.7cqw;
+}
+.label::before { content: ""; width: 7cqw; height: .45cqw; background: currentColor }
+
+.shot {
+  animation: show 0s var(--start) both, leave .2s ease-in calc(var(--end) - .2s) forwards;
+}
+
+.headline {
+  position: absolute;
+  top: 21%;
+  left: 8%;
+  font-size: 13.25cqw;
+  font-weight: 720;
+  letter-spacing: -.006em;
+  word-spacing: .035em;
+  line-height: 1.03;
+  white-space: nowrap;
+}
+.header + .shot .headline { top: 23%; font-size: 14.6cqw }
+.headline[data-compact="true"] { top: 22%; font-size: 10.8cqw; line-height: 1.15 }
+.headline span { display: block; animation: enter .38s cubic-bezier(.18,.75,.22,1) var(--start) both }
+.header + .shot .headline span { animation-name: opening }
+.header + .shot .subject { animation-name: opening; animation-delay: 0s }
+.headline span:nth-child(2) { animation-delay: calc(var(--start) + .075s) }
+.headline span:last-child { color: var(--accent); animation-delay: calc(var(--start) + .15s) }
+
+.picture, .bookends {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  overflow: visible;
+}
+.picture { top: 47%; height: 45% }
+.bookends { inset: 0; height: 100% }
+.subject, .detail, .back, .float, .glints {
+  animation: enter .45s cubic-bezier(.17,.8,.24,1) calc(var(--start) + .08s) both;
+}
+.back { --y: -5cqw; animation-delay: calc(var(--start) + .18s) }
+.detail { --x: -5cqw; --y: 1cqw; animation-delay: calc(var(--start) + .25s) }
+.glints { --y: 1.5cqw; animation-delay: calc(var(--start) + .38s) }
+.float {
+  --x: 5cqw;
+  --y: 2cqw;
+  animation-name: enter, drift;
+  animation-delay: calc(var(--start) + .32s), calc(var(--start) + .77s);
+  animation-duration: .45s, 1.5s;
+  animation-fill-mode: both, forwards;
+  animation-timing-function: cubic-bezier(.17,.8,.24,1), ease-in-out;
+}
+
+.finale {
+  --start: var(--outro);
+  text-align: center;
+  animation: show 0s var(--start) both;
+}
+.lockup {
+  position: absolute;
+  top: 26%;
+  width: 100%;
+  justify-content: center;
+  font-size: 17cqw;
+  font-weight: 825;
+  letter-spacing: -.022em;
+  gap: 2.3cqw;
+  line-height: 1;
+  animation: enter .5s ease-out var(--start) both;
+}
+.lockup svg { width: 21cqw; height: auto }
+.claim {
+  position: absolute;
+  top: 44%;
+  width: 100%;
+  left: 0;
+  font-size: 11.6cqw;
+  letter-spacing: -.008em;
+  word-spacing: .035em;
+  line-height: 1.06;
+  font-weight: 720;
+  animation: enter .48s ease-out calc(var(--start) + .22s) both;
+}
+.claim em {
+  display: block;
+  font-style: normal;
+  font-size: .94em;
+  color: var(--accent);
+  animation: enter .45s ease-out calc(var(--start) + .5s) both;
+}
+.address {
+  position: absolute;
+  top: 69%;
+  left: 0;
+  right: 0;
+  margin: auto;
+  width: fit-content;
+  max-width: 88%;
+  padding: 2.5cqw 5cqw;
+  border-radius: 6cqw;
+  font-weight: 650;
+  font-size: 4.7cqw;
+  line-height: 1.14;
+  overflow-wrap: anywhere;
+  color: var(--on-accent);
+  background: var(--accent);
+  animation: enter .45s ease-out calc(var(--start) + .82s) both;
+}
+
+dialog .lockup { top: 23% }
+dialog .claim { top: 39% }
+dialog .address {
+  top: 61%;
+  padding: 0;
+  font-size: 4.3cqw;
+  color: var(--muted);
+  background: transparent;
+}
+
+.endAction {
+  position: absolute;
+  inset: 66% 0 auto;
+  width: fit-content;
+  margin-inline: auto;
+  animation: revealAction .35s ease-out calc(var(--outro) + 1.25s) backwards;
+}
+@container (max-width: 290px) {
+  dialog .lockup { top: 21% }
+  dialog .claim { top: 35% }
+  dialog .address { top: 57% }
+  .endAction { top: 62% }
+}
+@keyframes revealAction {
+  from { visibility: hidden; opacity: 0; transform: translateY(8px) }
+}
+
+.track {
+  position: absolute;
+  inset: auto 8% 6%;
+  height: .85cqw;
+  background: var(--line);
+  overflow: hidden;
+  border-radius: 2cqw;
+}
+.track::after {
+  content: "";
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  animation: progress var(--duration) linear both;
+}
+
+@keyframes show { from { opacity: 0 } to { opacity: 1 } }
+@keyframes opening { from { opacity: .93; transform: translateY(2cqw) } to { opacity: 1; transform: none } }
+@keyframes enter {
+  from { opacity: 0; transform: translate(var(--x, 0), var(--y, 6cqw)) }
+  to { opacity: 1; transform: translate(0,0) }
+}
+@keyframes leave { to { opacity: 0; transform: translateY(-4cqw) } }
+@keyframes drift { 50% { transform: translateY(-2cqw) } to { transform: translateY(0) } }
+@keyframes glow {
+  0%, 100% { transform: translate(0,0) }
+  40% { transform: translate(-6%, -6%) }
+  72% { transform: translate(4%, 4%) }
+}
+@keyframes progress { from { transform: translateX(-100%) } to { transform: translateX(0) } }
+
+@media (prefers-reduced-motion: reduce) {
+  .film::before, .track::after, .time, .headline span, .picture g, .bookends g,
+  .header + .shot .headline span, .header + .shot .subject,
+  .lockup, .claim, .claim em, .address { animation: none }
+  .track { display: none }
+  .endAction { animation-duration: 0s; animation-delay: var(--outro) }
+  .shot { animation-duration: 0s; animation-delay: var(--start), var(--end) }
+  .header { animation-duration: 0s; animation-delay: var(--outro) }
+}

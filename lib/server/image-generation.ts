@@ -5,7 +5,7 @@ import { classifyImageError, ImageGenerationError } from "./image-errors.ts";
 import type { AuthSession } from "./auth.ts";
 import { logSecurityEvent } from "./security-store.ts";
 import { UsageDenied, type UsageMeter } from "./rate-limit.ts";
-import { ChatToolError, toolTimeoutMs } from "./chat-task.ts";
+import { ChatToolError, imageTimeoutMs } from "./chat-task.ts";
 
 import { assistantInstructions } from "./assistant-persona.ts";
 import { blockedResponse, protectedOutput } from "./output-validation.ts";
@@ -24,11 +24,12 @@ export function validateImagePrompt(value: unknown) {
 export async function generatePicture({ apiKey, prompt, signal, meter }: {
   apiKey: string; prompt: string; signal: AbortSignal; meter?: UsageMeter;
 }): Promise<GeneratedImage> {
-  const timeout = AbortSignal.timeout(toolTimeoutMs);
+  const timeout = AbortSignal.timeout(imageTimeoutMs);
   const startedAt = Date.now();
   try {
     const imageModel = imageModelWithResponseMetadata(apiKey);
     const ticket = await meter?.("image", imageModel.model.modelId);
+    await ticket?.authorize(Buffer.byteLength(prompt) + 4096 + 128);
     const result = await generateImage({
       model: imageModel.model, prompt, n: 1, maxRetries: 0,
       abortSignal: AbortSignal.any([signal, timeout]),
@@ -41,8 +42,9 @@ export async function generatePicture({ apiKey, prompt, signal, meter }: {
     };
   } catch (error) {
     if (error instanceof UsageDenied) throw error;
-    const failure = signal.aborted ? new ImageGenerationError("cancelled")
-      : timeout.aborted ? new ImageGenerationError("timeout") : classifyImageError(error);
+    // Limit narzędzia w czacie może upłynąć tuż przed lokalnym limitem modelu.
+    const failure = timeout.aborted || signal.reason?.name === "TimeoutError" ? new ImageGenerationError("timeout")
+      : signal.aborted ? new ImageGenerationError("cancelled") : classifyImageError(error);
     // Bez treści opisu, klucza, obrazu i surowej odpowiedzi dostawcy.
     console.warn("image_generation_failed", {
       code: failure.code, status: failure.httpStatus, elapsedMs: Date.now() - startedAt,

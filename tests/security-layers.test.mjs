@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { registerHooks } from "node:module";
 import test from "node:test";
 import { POST as agent } from "../app/api/agent/route.ts";
 import { POST as dashboard } from "../app/api/dashboard/route.ts";
@@ -32,11 +33,14 @@ const noProvider = (url) => assert.fail("Niespodziewane wywołanie: " + url);
 
 test("wspólny limit obejmuje próby odrzucone przez walidację, a brak licznika zamyka dostęp", async (t) => {
   const calls = [];
+  const attempts = [];
   let retryAfter = 0;
   let unavailable = false;
   t.mock.method(globalThis, "fetch", mockUsageFetch(noProvider, (args) => {
     calls.push(args);
     return unavailable ? Response.json({ code: "PGRST202" }, { status: 404 }) : Response.json(retryAfter);
+  }, (url, method, values) => {
+    if (url.pathname === "/rest/v1/api_usage") attempts.push(values);
   }));
 
   const conversationId = randomUUID();
@@ -68,6 +72,7 @@ test("wspólny limit obejmuje próby odrzucone przez walidację, a brak licznika
     "chat", "chat", "chat", "analysis", "email-triage", "missions", "research", "dashboard", "knowledge-upload", "knowledge-upload",
   ]);
   assert.ok(calls.every(({ p_limit, p_user_id }) => p_limit === 50 && p_user_id === defaultUserId));
+  assert.deepEqual(attempts, calls.map(({ p_endpoint }) => ({ endpoint: "no-model:" + p_endpoint, model: null })));
 
   retryAfter = 121;
   const limited = await dashboard(request("/api/dashboard", {}));
@@ -78,6 +83,54 @@ test("wspólny limit obejmuje próby odrzucone przez walidację, a brak licznika
   const failed = await chat("Czy jesteś dostępny?");
   assert.equal(failed.status, 503);
   assert.match((await failed.json()).error, /Nie udało się sprawdzić limitu/);
+  assert.equal(attempts.length, 10);
+});
+
+test("potwierdzenie wersji oraz odrzucenie wszystkich maili zużywają limit, lecz nie są wywołaniami modelu", async t => {
+  const hook = registerHooks({ resolve(specifier, context, next) {
+    return specifier === "server-only"
+      ? { shortCircuit: true, url: "data:text/javascript,export%20%7B%7D" }
+      : next(specifier, context);
+  } });
+  t.after(() => hook.deregister());
+  const attempts = [], reserved = [];
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async url => {
+    const path = new URL(url).pathname;
+    if (path === "/rest/v1/documents") return Response.json([{ id: "1" }, { id: "9" }]);
+    if (path === "/rest/v1/knowledge_upload_chunks") return Response.json([]);
+    return noProvider(url);
+  }, args => {
+    reserved.push(args.p_endpoint);
+    return Response.json(0);
+  }, (url, method, values) => {
+    if (url.pathname === "/rest/v1/api_usage") attempts.push(values.endpoint);
+  }));
+  const check = await upload(request("/api/upload", { title: "Zwroty", content: "Czas na zwrot wynosi 30 dni." }));
+  assert.equal(check.status, 409);
+  assert.deepEqual(await check.json(), { type: "confirm", replaceIds: ["1", "9"] });
+  const tooMany = await triage(request("/api/email-triage", { text: Array(11).fill("Mail").join("\n---\n") }));
+  assert.equal(tooMany.status, 400);
+  const longMail = await triage(request("/api/email-triage", { text: "x".repeat(12001) }));
+  assert.equal(longMail.status, 200);
+  assert.match((await longMail.json()).items[0].error, /za długi/);
+  assert.deepEqual(reserved, ["knowledge-upload", "email-triage", "email-triage"]);
+  assert.deepEqual(attempts, reserved.map(endpoint => "no-model:" + endpoint));
+});
+
+test("awaria po wywołaniu modelu nie zmienia rezerwacji na próbę bez zużycia", async t => {
+  const attempts = [];
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", mockUsageFetch(async url => {
+    assert.equal(new URL(url).pathname, "/api/v1/chat/completions");
+    requests++;
+    return Response.json({ error: { message: "Niedostępny", code: 503 } }, { status: 503 });
+  }, undefined, (url, method, values) => {
+    if (url.pathname === "/rest/v1/api_usage" && values.endpoint) attempts.push(values.endpoint);
+  }));
+  const response = await research(request("/api/missions/research", { topic: "Ceny przesyłek" }));
+  assert.equal(response.status, 502);
+  assert.equal(requests, 1);
+  assert.deepEqual(attempts, []);
 });
 
 test("dokumenty przyjmuje wyłącznie konto z listy administratorów", async (t) => {

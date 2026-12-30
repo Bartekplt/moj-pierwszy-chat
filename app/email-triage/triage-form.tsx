@@ -2,26 +2,28 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { loginPath } from "../../lib/auth/return-path";
-import { triageBatchLength, triageMailLimit, triagePriorities, type TriageItem } from "../../lib/email-triage";
+import { textLimitError } from "../../lib/text-limit";
+import { isTriageBatch, summarizeTriage, triageBatchLength, triageMailLimit, updateTriage, type TriageResult } from "../../lib/email-triage";
 
 const failure = "Nie udało się odebrać wyniku. Spróbuj ponownie.";
 
-function TriageCard({ item }: { item: TriageItem }) {
+function TriageCard({ item }: { item: TriageResult }) {
   const { number } = item;
-  const [copyStatus, setCopyStatus] = useState("");
+  const [copyStatus, setCopyStatus] = useState<{ draft: string; message: string }>();
 
-  if ("error" in item) return <article className="analysis-result">
+  const email = "email" in item ? item.email : item.previous;
+  if (!email) return <article className="analysis-result">
     <h2>Mail {number}</h2>
-    <p className="error">{item.error}</p>
+    <p className="error">{"error" in item ? item.error : failure}</p>
   </article>;
 
-  const { sender, subject, category, priority, reason, draft, sources } = item.email;
+  const { sender, subject, category, priority, reason, draft, sources } = email;
   async function copyDraft() {
     try {
       await navigator.clipboard.writeText(draft);
-      setCopyStatus("Szkic skopiowany.");
+      setCopyStatus({ draft, message: "Szkic skopiowany." });
     } catch {
-      setCopyStatus("Nie udało się skopiować szkicu. Możesz zaznaczyć tekst i skopiować go ręcznie.");
+      setCopyStatus({ draft, message: "Nie udało się skopiować szkicu. Możesz zaznaczyć tekst i skopiować go ręcznie." });
     }
   }
 
@@ -29,6 +31,7 @@ function TriageCard({ item }: { item: TriageItem }) {
     <article className="analysis-result">
       <h2>{subject === "Nie podano" ? "Bez tematu" : subject}</h2>
       <p className="status">Mail {number} · Od: {sender}</p>
+      {"error" in item && <p className="error">{item.error} Poniżej widzisz poprzedni wynik dla tego maila.</p>}
       <dl>
         <dt>Kategoria</dt><dd>{category}</dd>
         <dt>Priorytet</dt><dd>{priority}</dd>
@@ -41,7 +44,7 @@ function TriageCard({ item }: { item: TriageItem }) {
       </ul>}
       <div className="analysis-actions">
         <button type="button" className="secondary" onClick={copyDraft}>Kopiuj szkic</button>
-        <span className="status" role="status">{copyStatus}</span>
+        <span className="status" role="status">{copyStatus?.draft === draft && copyStatus.message}</span>
       </div>
     </article>
   );
@@ -51,20 +54,22 @@ export default function EmailTriageForm() {
   const [text, setText] = useState("");
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState("");
-  const [items, setItems] = useState<TriageItem[]>([]);
+  const [items, setItems] = useState<TriageResult[]>([]);
+  const { completed, missing, priorities } = summarizeTriage(items);
   const pending = useRef<AbortController | null>(null);
+  const lengthError = textLimitError(text, triageBatchLength);
+  const ready = !lengthError && Boolean(text.trim());
 
   useEffect(() => () => { pending.current?.abort(); }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending.current || !text.trim()) return;
+    if (pending.current || !ready) return;
 
     const controller = new AbortController();
     pending.current = controller;
     setWaiting(true);
     setError("");
-    setItems([]);
     try {
       const response = await fetch("/api/email-triage", {
         method: "POST",
@@ -79,8 +84,9 @@ export default function EmailTriageForm() {
 
       const body = await response.json();
       if (controller.signal.aborted) return;
-      if (response.ok && Array.isArray(body?.items)) setItems(body.items);
-      else setError(typeof body?.error === "string" ? body.error : failure);
+      if (response.ok && isTriageBatch(body?.items) && (!items.length || body.items.length === items.length)) {
+        setItems(updateTriage(items, body.items));
+      } else setError(typeof body?.error === "string" ? body.error : failure);
     } catch {
       if (!controller.signal.aborted) setError(failure);
     } finally {
@@ -96,23 +102,39 @@ export default function EmailTriageForm() {
       <form className="analysis-panel triage-form" onSubmit={submit}>
         <label htmlFor="triage-text">Wklej maile</label>
         <p id="triage-help" className="status">Wklej najwyżej {triageMailLimit} maili. Oddziel je linią zawierającą tylko <code>---</code>.</p>
-        <textarea id="triage-text" aria-describedby="triage-help" value={text} rows={13} maxLength={triageBatchLength}
-          disabled={waiting} required onChange={(event) => setText(event.target.value)} />
+        <textarea id="triage-text" placeholder={"Kiedy otrzymam zamówienie?\n---\nCzy mogę wymienić produkt?"} value={text} rows={13}
+          aria-invalid={Boolean(lengthError)} aria-describedby={lengthError ? "triage-length triage-help" : "triage-help"}
+          disabled={waiting} required onChange={(event) => {
+            setText(event.target.value);
+            setItems([]);
+            setError("");
+          }} />
+        {lengthError && <p className="error" id="triage-length" role="alert">{lengthError}</p>}
         <div className="analysis-actions">
-          <button type="submit" disabled={waiting || !text.trim()}>Posortuj</button>
-          <span className="status" role="status">{waiting && "Agent sortuje…"}</span>
+          <button type="submit" disabled={waiting || !ready}>Posortuj</button>
+          <span className="status" role="status">{waiting && (items.length
+            ? "Sortuję maile ponownie. Poniżej widzisz poprzednie wyniki."
+            : "Boguś porządkuje wiadomości…")}</span>
         </div>
-        {error && <p className="error" role="alert">{error}</p>}
+        {error && <p className="error" role="alert">{error}{items.length > 0 && " Poniżej widzisz poprzednie wyniki."}</p>}
       </form>
-      <div aria-live="polite" aria-busy={waiting}>
-        {items.length > 0 && <dl className="triage-summary" aria-label="Podsumowanie priorytetów">
-          {triagePriorities.map((priority) => (
-            <div key={priority}>
-              <dt>{priority}</dt>
-              <dd>{items.filter((item) => "email" in item && item.email.priority === priority).length}</dd>
-            </div>
-          ))}
-        </dl>}
+      <div aria-busy={waiting}>
+        <div role="status" aria-atomic="true">
+          {items.length > 0 && <p className="triage-coverage">
+            <span>Przeanalizowano <strong>{completed} z {items.length}</strong></span>
+            {missing > 0 && <span className="error">
+              {items.some(item => item.previous) ? "Bez nowego wyniku" : "Bez wyniku"} <strong>{missing}</strong>
+            </span>}
+          </p>}
+          {priorities.length > 0 && <dl className="triage-summary" aria-label="Podsumowanie priorytetów">
+            {priorities.map(({ priority, count }) => (
+              <div key={priority}>
+                <dt>{priority}</dt>
+                <dd>{count}</dd>
+              </div>
+            ))}
+          </dl>}
+        </div>
         {items.map((item) => <TriageCard key={item.number} item={item} />)}
       </div>
     </>

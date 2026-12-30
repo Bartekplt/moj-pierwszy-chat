@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import { DOCUMENT_LIMIT, XLSX_TYPE } from "../lib/documents";
+import { redirectExpiredSession } from "./session-screen";
 import { cellAddress, changeRange, sheetPreview, XLSX_RESULT, type SheetPreview } from "../lib/spreadsheets";
 
 export default function SpreadsheetResult({ output, disabled }: { output: unknown; disabled: boolean }) {
@@ -38,7 +39,7 @@ function GoogleSheetPreview({ preview, disabled }: { preview: SheetPreview; disa
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: "sheet-write", confirmation: preview.potwierdzenie }),
       });
-      if (response.status === 401) { window.location.replace("/"); return; }
+      if (response.status === 401) { redirectExpiredSession("/"); return; }
       const result = await response.json();
       if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Nie udało się zapisać zmian.");
       setFeedback(`Zapisano zmiany w Google Sheets (liczba komórek: ${result.updatedCells}).`);
@@ -59,11 +60,14 @@ function GoogleSheetPreview({ preview, disabled }: { preview: SheetPreview; disa
       {" · "}{preview.karta} · {preview.zakres}</p>
     <details open>
       <summary>Wartości przed i po zmianie</summary>
-      <div className="sheet-table"><table>
-        <thead><tr><th>Komórka</th><th>Przed</th><th>Po</th></tr></thead>
-        <tbody>{cells.map((cell) => <tr key={cell.address}><th scope="row">{cell.address}</th>
-          <td>{label(cell.before)}</td><td>{label(cell.after)}</td></tr>)}</tbody>
-      </table></div>
+      <div className="sheet-table" role="region" tabIndex={0}
+        aria-label={`Wartości przed i po zmianie w karcie ${preview.karta}, zakres ${preview.zakres}`}>
+        <table>
+          <thead><tr><th scope="col">Komórka</th><th scope="col">Przed</th><th scope="col">Po</th></tr></thead>
+          <tbody>{cells.map((cell) => <tr key={cell.address}><th scope="row">{cell.address}</th>
+            <td>{label(cell.before)}</td><td>{label(cell.after)}</td></tr>)}</tbody>
+        </table>
+      </div>
     </details>
     {(status === "ready" || status === "saving") && <div className="image-actions">
       <button type="button" disabled={disabled || status === "saving"} onClick={() => void write()}>

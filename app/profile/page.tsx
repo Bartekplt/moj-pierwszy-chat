@@ -1,4 +1,4 @@
-import Link from "next/link";
+import WorkspaceHeader from "../workspace-header";
 import { requirePageSession } from "../../lib/server/page-auth.ts";
 import { commercePreferenceExample, commercePreferenceFields, isCommercePreference, profilePreferenceLabel } from "../../lib/server/user-profile";
 import { loadStoredUserProfile } from "../../lib/supabase";
@@ -6,7 +6,7 @@ import ProfileEditor from "./profile-editor";
 
 export const dynamic = "force-dynamic";
 
-export const metadata = { title: "Mój profil | Mój chatbot" };
+export const metadata = { title: "Mój profil | Boguś" };
 
 export default async function ProfilePage() {
   const { client } = await requirePageSession("/profile");
@@ -30,13 +30,10 @@ export default async function ProfilePage() {
 
   return (
     <main className="workspace profile-workspace">
-      <header className="chat-header history-header">
-        <div className="brand">
-          <span className="chat-mark" aria-hidden="true" />
-          <h1>Mój profil</h1>
-        </div>
-        <Link className="workspace-link" href="/" prefetch={false}>Wróć do czatu</Link>
-      </header>
+      <WorkspaceHeader />
+      <div className="workspace-title">
+        <div><h1>Mój profil</h1><p>Zmień wybrane pole i kliknij „Zapisz”.</p></div>
+      </div>
       {profile === undefined
         ? <p className="error" role="alert">Nie udało się wczytać profilu. Odśwież stronę, aby spróbować ponownie.</p>
         : <ProfileEditor name={profile?.name ?? ""} preferences={preferences} />}

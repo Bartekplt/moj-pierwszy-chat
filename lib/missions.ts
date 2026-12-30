@@ -50,8 +50,8 @@ export const missions: readonly MissionDefinition[] = [
     id: "raport",
     kind: "report",
     name: "Raport",
-    description: "Przeszukuje internet i zbiera najważniejsze informacje w krótkim raporcie ze źródłami.",
-    fields: [{ id: "topic", label: "Temat", placeholder: "Np. Kiedy można obserwować Perseidy?", maxLength: 200 }],
+    description: "Zbiorę najważniejsze informacje na wybrany temat i podam źródła.",
+    fields: [{ id: "topic", label: "Temat", placeholder: "Np. Jak sklepy odzieżowe ograniczają zwroty?", maxLength: 200 }],
     sections: [
       { id: "summary", title: "Podsumowanie", format: "sentences", min: 3, max: 3 },
       { id: "facts", title: "Fakty", format: "cited-facts", min: 4, max: 6 },
@@ -69,7 +69,7 @@ export const missions: readonly MissionDefinition[] = [
     id: "porownanie-trzech-firm",
     kind: "comparison",
     name: "Porównanie trzech firm",
-    description: "Porównuje trzy firmy lub produkty według tych samych kryteriów i wskazuje wybór, jeśli źródła na to pozwalają.",
+    description: "Porównam trzy firmy lub produkty według Twoich kryteriów.",
     fields: [
       ...comparisonCompanyFields.map((id, index) => ({
         id, label: `Firma lub produkt ${index + 1}`, placeholder: "Podaj nazwę", maxLength: 200,
@@ -87,14 +87,14 @@ export const missions: readonly MissionDefinition[] = [
     id: inventoryMissionId,
     kind: "inventory",
     name: "Uzupełnienie zapasów",
-    description: "Wskazuje produkty, których może zabraknąć przed dostawą, na podstawie zapasu i sprzedaży z ostatnich 14 dni.",
+    description: "Sprawdzę, których produktów może zabraknąć przed dostawą.",
     fields: [{
       id: "inventory",
       label: "Dane produktów",
-      placeholder: "Data sprawdzenia: DD.MM.RRRR\nProdukt | Dostępne sztuki | Sprzedane sztuki w ostatnich 14 dniach | Przewidywana data dostawy",
+      placeholder: "Data sprawdzenia: DD.MM.RRRR\nProdukt | Dostępne sztuki | Sprzedaż z 14 dni | Data dostawy",
       hint: `Wklej datę sprawdzenia i do ${inventoryProductLimit} produktów. Dane w każdym wierszu oddziel znakiem |. Nieznane wartości oznacz jako „${inventoryMissingData}”.`,
       maxLength: inventoryInputLimit,
-      rows: 12,
+      rows: 4,
     }],
     instructions: [
       "Oblicz kalkulatorem średnią dzienną sprzedaż, dzieląc sprzedaż z ostatnich 14 dni przez 14.",

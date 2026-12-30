@@ -3,10 +3,14 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { loginPath } from "../../lib/auth/return-path";
+import { textLimitError } from "../../lib/text-limit";
 import { formatInventoryRow, formatMissionCompletion, missionResultText } from "../../lib/mission-text";
-import { inventoryColumns, type CompletedMissionResult, type InventoryRun, type MissionDisplay, type MissionResult, type MissionSource } from "../../lib/missions";
+import { inventoryColumns, inventoryProductLimit, type CompletedMissionResult, type InventoryRun, type MissionDisplay, type MissionResult, type MissionSource } from "../../lib/missions";
 
 const failure = "Nie udało się odebrać wyniku misji. Spróbuj ponownie.";
+
+const choiceLabels = { report: "Raport", comparison: "Porównanie", inventory: "Zapasy" };
+type MissionDraft = { fields: Record<string, string>; result?: CompletedMissionResult };
 
 function CopyMissionResult({ mission, result }: { mission: MissionDisplay; result: CompletedMissionResult }) {
   const [notice, setNotice] = useState("");
@@ -184,7 +188,7 @@ function InventoryHistory({ mission, runs, waiting, onUseInput }: {
       {error && <p className="error" role="alert">{error}</p>}
       {!visible ? (
         <p className="error" role="alert">Nie udało się wczytać historii misji. Odśwież stronę, aby spróbować ponownie.</p>
-      ) : visible.length === 0 ? <p className="status">Brak zapisanych wykonań.</p> : (
+      ) : visible.length === 0 ? <p className="status">Uruchom analizę zapasów, a tutaj zobaczysz jej wynik.</p> : (
         <ul className="mission-history">
           {visible.map(({ id, createdAt, input, result }) => {
             const date = formatMissionCompletion(createdAt);
@@ -220,10 +224,9 @@ function InventoryHistory({ mission, runs, waiting, onUseInput }: {
 export default function MissionPicker({ missions, inventoryRuns }: { missions: MissionDisplay[]; inventoryRuns: InventoryRun[] | null }) {
   const router = useRouter();
   const [selectedId, setSelectedId] = useState(missions[0]?.id);
-  const [fields, setFields] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, MissionDraft>>({});
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState("");
-  const [result, setResult] = useState<CompletedMissionResult>();
   const pending = useRef<AbortController | null>(null);
   const inventoryField = useRef<HTMLTextAreaElement>(null);
 
@@ -232,13 +235,28 @@ export default function MissionPicker({ missions, inventoryRuns }: { missions: M
   const selected = missions.find(({ id }) => id === selectedId);
   if (!selected) return null;
   const mission = selected;
-  const ready = mission.kind === "inventory" || mission.fields.every(({ id, optional }) => optional || fields[id]?.trim());
+  const fields = drafts[mission.id]?.fields ?? {};
+  const result = drafts[mission.id]?.result;
+  const lengthErrors = Object.fromEntries(mission.fields.map(({ id, maxLength }) =>
+    [id, textLimitError(fields[id] ?? "", maxLength)]));
+  const ready = mission.fields.every(({ id, optional }) => !lengthErrors[id] && (optional || fields[id]?.trim()));
+
+  function updateField(id: string, value: string) {
+    if (pending.current || fields[id] === value) return;
+    // Zmiana danych unieważnia wyłącznie wynik tej misji.
+    setDrafts(previous => ({
+      ...previous,
+      [mission.id]: { fields: { ...previous[mission.id]?.fields, [id]: value } },
+    }));
+    setError("");
+  }
 
   function useInventoryInput(input: string) {
     if (pending.current) return;
-    setFields({ inventory: input });
-    setError("");
-    setResult(undefined);
+    if (fields.inventory !== input) {
+      if (fields.inventory?.trim() && !window.confirm("Zastąpić wpisane dane produktów danymi z historii?")) return;
+      updateField("inventory", input);
+    }
     inventoryField.current?.focus();
   }
 
@@ -250,7 +268,6 @@ export default function MissionPicker({ missions, inventoryRuns }: { missions: M
     pending.current = controller;
     setWaiting(true);
     setError("");
-    setResult(undefined);
     try {
       const response = await fetch("/api/misje", {
         method: "POST",
@@ -266,7 +283,7 @@ export default function MissionPicker({ missions, inventoryRuns }: { missions: M
       const body = await response.json();
       if (controller.signal.aborted) return;
       if (response.ok && (body?.status === "done" || body?.status === "no-sources" || body?.status === "comparison" || body?.status === "inventory")) {
-        setResult(body);
+        setDrafts(previous => ({ ...previous, [mission.id]: { fields, result: body } }));
         if (body.status === "inventory") router.refresh();
       } else {
         setError(typeof body?.error === "string" ? body.error : failure);
@@ -284,63 +301,66 @@ export default function MissionPicker({ missions, inventoryRuns }: { missions: M
   return (
     <>
       <form className="analysis-panel mission-panel mission-form" onSubmit={submit}>
-        <fieldset className="mission-options" disabled={waiting}>
-          <legend>Wybierz misję</legend>
+        <fieldset className="mission-options" aria-label="Wybierz misję" disabled={waiting}>
           {missions.map((option) => (
-            <div key={option.id}>
-              <label className="mission-option">
-                <input type="radio" name="mission" value={option.id} checked={option.id === selectedId} onChange={() => {
-                  setSelectedId(option.id);
-                  setFields({});
-                  setError("");
-                  setResult(undefined);
-                }} />
-                <span><strong>{option.name}</strong><span>{option.description}</span></span>
-              </label>
-              {option.kind === "inventory" && (
-                <details className="mission-contract">
-                  <summary>Szczegóły misji „{option.name}”</summary>
-                  <dl>
-                    <dt>Cel</dt><dd>{option.description}</dd>
-                    <dt>Dostępne narzędzia</dt><dd>{option.tools}</dd>
-                    <dt>Format wyniku</dt><dd>{option.resultFormat}</dd>
-                    <dt>Co sprawdzić przed użyciem wyniku</dt><dd>{option.control}</dd>
-                  </dl>
-                </details>
-              )}
-            </div>
+            <label key={option.id} className="mission-option">
+              <input type="radio" name="mission" value={option.id} checked={option.id === selectedId} onChange={() => {
+                setSelectedId(option.id);
+                setError("");
+              }} />
+              <span>{choiceLabels[option.kind]}</span>
+            </label>
           ))}
         </fieldset>
-        {mission.fields.map(({ id, label, placeholder, maxLength, hint, optional, rows }) => {
+        <p className="mission-intro" role="status">{mission.description}</p>
+        {mission.kind === "inventory" && (
+          <details className="mission-contract">
+            <summary>Jak przygotować dane?</summary>
+            <p>W pierwszym wierszu wpisz datę sprawdzenia. W kolejnych podaj nazwę produktu, zapas, sprzedaż z ostatnich 14 dni i datę dostawy.</p>
+            <dl>
+              <dt>Przykład</dt>
+              <dd className="mission-example">12.03.2026<br />Plecak | 8 | 28 | 18.03.2026</dd>
+              <dt>Jak liczę zapasy</dt><dd>{mission.tools}</dd>
+              <dt>Co otrzymasz</dt><dd>{mission.resultFormat}</dd>
+              <dt>Przed zamówieniem</dt><dd>{mission.control}</dd>
+            </dl>
+          </details>
+        )}
+        {mission.fields.map(({ id, label, placeholder, hint, optional, rows }) => {
           const inventory = mission.kind === "inventory";
-          const describedBy = [hint && `hint-${id}`, inventory && error && "inventory-input-feedback"].filter(Boolean).join(" ");
+          const lengthError = lengthErrors[id];
+          const describedBy = [lengthError && `length-${id}`, hint && `hint-${id}`, inventory && error && "inventory-input-feedback"].filter(Boolean).join(" ");
           const field = {
+            "aria-invalid": Boolean(lengthError),
             "aria-describedby": describedBy || undefined,
             value: fields[id] ?? "",
-            placeholder, maxLength, required: !optional && !inventory, disabled: waiting,
+            placeholder, required: !optional, disabled: waiting,
             onChange(event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) {
-              const value = event.target.value;
-              setFields((previous) => ({ ...previous, [id]: value }));
-              if (inventory) setError("");
+              updateField(id, event.target.value);
             },
           };
+          const visibleRows = inventory && rows
+            ? Math.max(rows, field.value.split("\n", inventoryProductLimit + 2).length) : rows;
           return <label key={id} className="mission-field">
             {label}
-            {rows ? <textarea {...field} rows={rows} ref={inventory ? inventoryField : undefined} /> : <input {...field} />}
+            {visibleRows ? <textarea {...field} rows={visibleRows} ref={inventory ? inventoryField : undefined} /> : <input {...field} />}
+            {lengthError && <small id={`length-${id}`} className="error" role="alert">{lengthError}</small>}
             {hint && <small id={`hint-${id}`} className="status">{hint}</small>}
           </label>;
         })}
         <button type="submit" disabled={waiting || !ready}>Uruchom misję</button>
-        {waiting && <p className="status" role="status">Agent pracuje…</p>}
-        {error && <p id={mission.kind === "inventory" ? "inventory-input-feedback" : undefined} className="error" role="alert">{error}</p>}
+        {waiting && <p className="status" role="status">Boguś przygotowuje wynik…</p>}
+        {error && <p id={mission.kind === "inventory" ? "inventory-input-feedback" : undefined} className="error" role="alert">
+          {error}{result && " Poniżej znajdziesz poprzedni wynik."}
+        </p>}
       </form>
       <div aria-live="polite" aria-busy={waiting}>
-        {result && <>
+        {!waiting && result && <>
           <MissionReport mission={mission} result={result} />
           <p className="status mission-completed">
             Wykonano <time dateTime={result.completedAt}>{formatMissionCompletion(result.completedAt)}</time> (czas polski)
           </p>
-          <CopyMissionResult mission={mission} result={result} />
+          <CopyMissionResult key={mission.id} mission={mission} result={result} />
         </>}
       </div>
       {mission.kind === "inventory" && (

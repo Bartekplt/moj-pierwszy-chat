@@ -39,10 +39,10 @@ export function partialToolResult(tool: ChatToolName, output: unknown): string |
     case "oswiadczeniaZdrowotneUE":
       return `Rejestr UE: ${result.liczbaDopasowan} pasujących wpisów. Linki są w źródłach odpowiedzi.`;
     case "notatki":
-      if (result.zapisano === true) return "Zapisano notatkę.";
+      // Sama propozycja nie jest wynikiem. Potwierdzenie udostępnia wyłącznie interfejs.
       if (Array.isArray(result.notatki)) {
         const examples = result.notatki.slice(0, 2).map((note) => displayText(note.tresc));
-        return `Notatki w sesji: ${result.notatki.length}${examples.length ? `, m.in. ${examples.join(" / ")}` : ""}.`;
+        return `Znalezione notatki: ${result.notatki.length}${examples.length ? `, m.in. ${examples.join(" / ")}` : ""}.`;
       }
       break;
     case "diagnostyka":

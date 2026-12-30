@@ -4,7 +4,7 @@ export const DOCUMENT_LIMIT = 2 * 1024 * 1024;
 export const DOCUMENT_TYPES = [PDF_TYPE, XLSX_TYPE];
 export const DOCUMENT_INPUT_ERROR = "Wybierz poprawny PDF lub XLSX o rozmiarze do 2 MB.";
 export const DOCUMENT_REQUEST_ERROR =
-  "Rozmowa z załącznikami jest za duża. Otwórz nową kartę czatu i wyślij dokument z pytaniem.";
+  "Rozmowa z załącznikami jest za duża. Usuń załącznik lub wybierz mniejszy plik.";
 
 export function documentType(filename: string) {
   if (/\.pdf$/i.test(filename)) return PDF_TYPE;

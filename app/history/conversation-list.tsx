@@ -1,9 +1,9 @@
 "use client";
 
-import Link from "next/link";
+import Link from "../page-link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { conversationHref, conversationNotFound } from "../../lib/chat";
+import { conversationHref } from "../../lib/chat";
 
 type Conversation = { id: string; title: string; createdAt: string; dateLabel: string; messageLabel: string };
 
@@ -12,6 +12,7 @@ export default function ConversationList({ conversations }: { conversations: Con
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [deleted, setDeleted] = useState<Set<string>>(() => new Set());
   const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const visible = conversations.filter(({ id }) => !deleted.has(id));
   const selectedIds = visible.filter(({ id }) => selected.has(id)).map(({ id }) => id);
@@ -33,10 +34,11 @@ export default function ConversationList({ conversations }: { conversations: Con
       : `Usunąć rozmowę „${title}” razem ze wszystkimi wiadomościami?`;
     if (!window.confirm(question)) return;
 
+    setNotice("");
     setError("");
     setPending(true);
     const removed = new Set<string>();
-    let missing = false;
+    let missing = 0;
     try {
       const batchSize = 4;
       for (let offset = 0; offset < ids.length; offset += batchSize) {
@@ -49,9 +51,9 @@ export default function ConversationList({ conversations }: { conversations: Con
           }
         }));
         results.forEach((status, index) => {
-          if (status === 204) removed.add(batch[index]);
+          if (status === 204 || status === 404) removed.add(batch[index]);
+          if (status === 404) missing++;
         });
-        if (results.includes(404)) missing = true;
         if (results.includes(401)) {
           window.location.replace("/");
           return;
@@ -63,17 +65,26 @@ export default function ConversationList({ conversations }: { conversations: Con
         setSelected((previous) => new Set([...previous].filter((id) => !removed.has(id))));
         router.refresh();
       }
+      if (missing) setNotice(ids.length === 1
+        ? "Tej rozmowy nie ma już w historii."
+        : `W historii nie było już ${missing} z ${ids.length} zaznaczonych rozmów.`);
       const failedCount = ids.length - removed.size;
-      if (failedCount) setError(title === undefined
+      if (failedCount) setError(ids.length > 1
         ? `Nie udało się usunąć ${failedCount} z ${ids.length} zaznaczonych rozmów. Spróbuj ponownie.`
-        : missing ? conversationNotFound : "Nie udało się usunąć rozmowy. Spróbuj ponownie.");
+        : "Nie udało się usunąć rozmowy. Spróbuj ponownie.");
     } finally {
       setPending(false);
     }
   }
 
+  const feedback = notice && <p className="status" role="status">{notice}</p>;
   if (visible.length === 0) {
-    return <p className="history-empty">Masz ofertę do dopracowania, marżę do policzenia albo wiadomość od klienta? Zacznij rozmowę i zajmiemy się tym razem.</p>;
+    return (
+      <>
+        {feedback}
+        <p className="history-empty">Wybierz „Nowa rozmowa” i napisz do Bogusia. Zapisane rozmowy znajdziesz tutaj.</p>
+      </>
+    );
   }
 
   return (
@@ -90,6 +101,7 @@ export default function ConversationList({ conversations }: { conversations: Con
           onClick={() => void remove(selectedIds)}>Usuń zaznaczone</button>
       </div>
       {pending && <p className="activity" role="status">Usuwam rozmowy…</p>}
+      {feedback}
       {error && <p className="error" role="alert">{error}</p>}
       <ul className="history-list">
         {visible.map(({ id, title, createdAt, dateLabel, messageLabel }) => (

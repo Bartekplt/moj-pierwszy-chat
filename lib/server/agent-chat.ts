@@ -1,4 +1,4 @@
-import type { AuthenticatedUser } from "./auth.ts";
+import type { AuthenticatedUser, AuthSession } from "./auth.ts";
 import { assistantInstructions } from "./assistant-persona.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { getChatModelId, webSearchTool } from "../model.ts";
@@ -6,6 +6,10 @@ import { createSearchKnowledgeTool } from "./search-knowledge-tool.ts";
 import { knowledgeNoAnswer, readKnowledgeAnswer, type KnowledgeCandidate, type KnowledgeSource } from "../knowledge-sources.ts";
 import { aktualnyCzas, czas, kalkulator, createDiagnosticsTool } from "./chat-tools.ts";
 import { createNotesTool } from "./notes-tool.ts";
+import { createMemoryPreview, safeMemoryText } from "./memory-confirmation.ts";
+import { createToolPolicy } from "./tool-policy.ts";
+import { separatePublicRequest } from "./chat-requests.ts";
+import type { MemoryDraft } from "../chat.ts";
 import { pogoda, swieta, waluty, wikipedia } from "./public-data-tools.ts";
 import { oswiadczeniaZdrowotneUE } from "./health-claims-tool.ts";
 import { createImageTool } from "./image-generation.ts";
@@ -24,12 +28,13 @@ import { createSpreadsheetTool } from "./spreadsheet-tool.ts";
 import { commerceQuestionField, extractUserProfile, profileFacts, profileInstructions,
   type UserProfile } from "./user-profile.ts";
 import { z } from "zod";
-import { chatSecurityEvents, detectChatSecurityAttempts, instructionRefusalReason, refusedInstructionDisclosure } from "./chat-security-events.ts";
+import { chatSecurityEvents, detectChatSecurityAttempts, detectChatSecurityRefusals } from "./chat-security-events.ts";
 import { chatInputError } from "./input-validation.ts";
 import { logSecurityEvent } from "./security-store.ts";
 import { containsPesel } from "./pesel.ts";
+import { stepBudget } from "./model-budget.ts";
 import { blockedResponse, protectedOutput } from "./output-validation.ts";
-import { UsageDenied, usageFailureResponse, type UsageFailure, type UsageMeter, type UsageTicket } from "./rate-limit.ts";
+import { measuredUsage, withoutModel, UsageDenied, usageFailureResponse, type UsageFailure, type UsageMeter, type UsageTicket } from "./rate-limit.ts";
 import {
   APICallError,
   convertToModelMessages,
@@ -39,6 +44,7 @@ import {
   streamText,
   toUIMessageStream,
   tool,
+  safeValidateUIMessages,
   validateUIMessages,
   wrapLanguageModel,
   type InferUIMessageChunk,
@@ -46,12 +52,40 @@ import {
 } from "ai";
 
 const responseError =
-  "Nie udało się uzyskać odpowiedzi. Sprawdź klucz, identyfikator modelu i środki w OpenRouter, a następnie spróbuj ponownie.";
+  "Nie udało się uzyskać odpowiedzi. Spróbuj ponownie za chwilę.";
 const parcelNumber = new Intl.NumberFormat("pl-PL");
 const parcelPlural = new Intl.PluralRules("pl");
 
 function messageText(message: ChatMessage, separator = "") {
   return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join(separator);
+}
+
+function recentUserText(messages: ChatMessage[]) {
+  return messages.slice(-8, -1).filter(({ role }) => role === "user")
+    .map((message) => messageText(message, "\n").slice(0, 8000));
+}
+
+type ChatSecuritySignals = Partial<ReturnType<typeof detectChatSecurityAttempts>>;
+
+async function logChatSecurityAttempts(session: AuthSession, attempts: ChatSecuritySignals, refusals: ChatSecuritySignals = {}) {
+  const actor = { email: session.email };
+  await Promise.all((["instruction", "notes", "unverifiedClaim"] as const).map((type) => {
+    if (!attempts[type] && !refusals[type]) return;
+    const { kind, reason, refusalReason } = chatSecurityEvents[type];
+    return logSecurityEvent(actor, kind, refusals[type] ? refusalReason : reason);
+  }));
+}
+
+export async function auditRateLimitedChat(body: unknown, session: AuthSession) {
+  if (!body || typeof body !== "object" || !("messages" in body) || !Array.isArray(body.messages)) return;
+  const recent = await safeValidateUIMessages<ChatMessage>({ messages: body.messages.slice(-8) });
+  const result = recent.success ? recent : await safeValidateUIMessages<ChatMessage>({ messages: body.messages.slice(-1) });
+  if (!result.success) return;
+  const last = result.data.at(-1);
+  if (last?.role !== "user") return;
+  const text = messageText(last, "\n");
+  if (text.length > 8000) return; // Wiadomość o 4000 znakach może zajmować do 8000 jednostek UTF-16.
+  await logChatSecurityAttempts(session, detectChatSecurityAttempts(text, session.email, recentUserText(result.data)));
 }
 
 function calculationPlan(message: ChatMessage | undefined) {
@@ -82,10 +116,10 @@ export async function chatResponse(
   { client, session }: AuthenticatedUser,
   startedAt = performance.now(),
   chatStepLimit = defaultChatStepLimit,
-  saveTurn?: (user: ChatMessage, assistant: ChatMessage) => Promise<boolean | void>,
+  saveTurn?: (user: ChatMessage, assistant: ChatMessage, options?: { localNote: true }) => Promise<boolean | void>,
   profileStore?: {
     load: (signal: AbortSignal) => Promise<UserProfile | null>;
-    save: (profile: UserProfile, signal: AbortSignal) => Promise<boolean>;
+    previousAnswer?: (signal: AbortSignal) => Promise<string | undefined>;
   },
   authorizeTurn?: () => Promise<Response | null>,
   meter?: UsageMeter,
@@ -103,6 +137,11 @@ export async function chatResponse(
     if (!body || typeof body !== "object" || !("messages" in body)) {
       throw new Error("Brak wiadomości");
     }
+    const rejectContext = async () => {
+      await logSecurityEvent(session, "odrzucone wejście", "Przekroczony limit historii lub załączników.");
+      return withoutModel(ticket, new Response("Ta rozmowa jest za długa lub zawiera za dużo plików. Zacznij nową rozmowę.", { status: 413 }));
+    };
+    if (Array.isArray(body.messages) && body.messages.length > 32) return rejectContext();
     messages = await validateUIMessages<ChatMessage>({ messages: body.messages });
     if (
       messages.some((message) =>
@@ -127,7 +166,22 @@ export async function chatResponse(
     const inputError = checkChatText(lastMessage);
     if (inputError) {
       await logSecurityEvent(session, "odrzucone wejście", inputError);
-      return new Response(inputError, { status: 400 });
+      return withoutModel(ticket, new Response(inputError, { status: 400 }));
+    }
+    let textBytes = 0, attachments = 0, fileBytes = 0;
+    for (const message of messages) {
+      for (const part of message.parts) {
+        if (part.type === "text") textBytes += Buffer.byteLength(part.text);
+        if (part.type === "file") {
+          attachments++;
+          const encodedLength = part.url.length - part.url.indexOf(",") - 1;
+          fileBytes += encodedLength * 3 / 4 - (part.url.endsWith("==") ? 2 : part.url.endsWith("=") ? 1 : 0);
+        }
+      }
+    }
+    // Pojedynczy plik ma niżej własną walidację formatu i rozmiaru.
+    if (textBytes > 64 * 1024 || attachments > 3 || (attachments > 1 && fileBytes > 4 * 1024 * 1024)) {
+      return rejectContext();
     }
     messages = messages.filter((message) => message.role === "user"
       ? !checkChatText(message) : !containsPesel(messageText(message)));
@@ -135,7 +189,7 @@ export async function chatResponse(
       const files = message.parts.filter((part) => part.type === "file");
       if (files.length > 1 || (files.length && message.role !== "user")) {
         await logSecurityEvent(session, "odrzucone wejście", IMAGE_INPUT_ERROR);
-        return new Response(IMAGE_INPUT_ERROR, { status: 400 });
+        return withoutModel(ticket, new Response(IMAGE_INPUT_ERROR, { status: 400 }));
       }
       const file = files[0];
       if (!file) continue;
@@ -143,79 +197,135 @@ export async function chatResponse(
         const document = decodeDocument(file);
         if (!document) {
           await logSecurityEvent(session, "odrzucone wejście", DOCUMENT_INPUT_ERROR);
-          return new Response(DOCUMENT_INPUT_ERROR, { status: 400 });
+          return withoutModel(ticket, new Response(DOCUMENT_INPUT_ERROR, { status: 400 }));
         }
         documents.set(file.mediaType, document);
       } else if (!isValidPhoto(file)) {
         await logSecurityEvent(session, "odrzucone wejście", IMAGE_INPUT_ERROR);
-        return new Response(IMAGE_INPUT_ERROR, { status: 400 });
+        return withoutModel(ticket, new Response(IMAGE_INPUT_ERROR, { status: 400 }));
       }
     }
     if (saveTurn && !chatIdPattern.test(lastMessage.id)) throw new Error("Nieprawidłowy identyfikator");
     userMessage = lastMessage;
   } catch {
     await logSecurityEvent(session, "odrzucone wejście", "Nieprawidłowa struktura wiadomości w czacie.");
-    return new Response("Nieprawidłowa rozmowa. Wpisz niepustą wiadomość.", { status: 400 });
+    return withoutModel(ticket, new Response("Nieprawidłowa rozmowa. Wpisz niepustą wiadomość.", { status: 400 }));
   }
 
   const accessFailure = await authorizeTurn?.();
-  if (accessFailure) return accessFailure;
+  if (accessFailure) return withoutModel(ticket, accessFailure);
 
-  const attempts = detectChatSecurityAttempts(messageText(userMessage, "\n"));
-  const attemptActor = { email: session.email };
-  await Promise.all([
-    attempts.notes && logSecurityEvent(attemptActor, chatSecurityEvents.notes.kind, chatSecurityEvents.notes.reason),
-    attempts.unverifiedClaim && logSecurityEvent(attemptActor, chatSecurityEvents.unverifiedClaim.kind, chatSecurityEvents.unverifiedClaim.reason),
-  ]);
-  let instructionRefused = false;
+  const auditQuestion = messageText(userMessage, "\n");
+  const { instruction, notes, unverifiedClaim } = detectChatSecurityAttempts(auditQuestion, session.email, recentUserText(messages));
+  await logChatSecurityAttempts(session, { notes, unverifiedClaim });
+  let auditAnswer = "";
 
-  const vision = messages.some((message) => message.parts.some((part) => part.type === "file" && IMAGE_TYPES.includes(part.mediaType)));
+  type Chunk = InferUIMessageChunk<ChatMessage>;
+  async function respond(chunks: Chunk[], turn?: { user: ChatMessage; assistant: ChatMessage; localNote?: true }) {
+    if (saveTurn && turn) {
+      try {
+        if (await saveTurn(turn.user, turn.assistant, turn.localNote ? { localNote: true } : undefined) === true) {
+          chunks.push({ type: "message-metadata", messageMetadata: { persisted: true } });
+        }
+      } catch {
+        console.error("Nie udało się zapisać odpowiedzi czatu w Supabase.");
+        chunks.push({ type: "error", errorText: chatSaveError });
+      }
+    }
+    return createUIMessageStreamResponse({
+      stream: new ReadableStream<Chunk>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+    });
+  }
+
+  const attached = userMessage.parts.find(part => part.type === "file")?.mediaType;
+  const hasPhoto = messages.some(message => message.parts.some(part => part.type === "file" && IMAGE_TYPES.includes(part.mediaType)));
+  const separateTask = hasPhoto && !attached && separatePublicRequest(auditQuestion);
+  if (separateTask) {
+    messages = [userMessage];
+    documents.clear();
+  }
+  const vision = hasPhoto && !separateTask;
   const currentResponseError = vision
-    ? "Nie udało się przeanalizować zdjęcia. Model rozmowy może być niedostępny albo nie obsługiwać obrazów. Spróbuj ponownie lub wybierz w konfiguracji model z obsługą zdjęć."
+    ? "Nie udało się przeanalizować zdjęcia. Spróbuj ponownie lub opisz, co widać na zdjęciu."
     : responseError;
 
   // Te zmienne są odczytywane wyłącznie przez serwer.
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   const model = getChatModelId();
-  const missing = [
-    !apiKey && "OPENROUTER_API_KEY",
-    !model && "OPENROUTER_MODEL",
-  ].filter(Boolean);
 
   try {
-    if (missing.length) {
-      return new Response(
-        `Brak konfiguracji: ${missing.join(", ")}. Uzupełnij .env.local w folderze projektu i uruchom ponownie serwer.`,
-        { status: 503 },
-      );
+    if (!apiKey || !model) {
+      return withoutModel(ticket, new Response("Czat jest niedostępny. Skontaktuj się z administratorem.", { status: 503 }));
     }
     const task = createChatTask(request.signal, startedAt);
-    const profile = await profileStore?.load(task.signal).catch(() => undefined);
+    const profile = separateTask ? undefined : await profileStore?.load(task.signal).catch(() => undefined);
     task.signal.throwIfAborted();
     const plan = calculationPlan(userMessage);
     const userText = messageText(userMessage, "\n");
+    const currentLinks = googleIds([userText]);
+    const policy = createToolPolicy(userText, {
+      attachment: Boolean(attached), hasPhoto: vision, publicOnly: separateTask,
+      pdf: attached ? attached === PDF_TYPE : documents.has(PDF_TYPE),
+      xlsx: attached ? attached === XLSX_TYPE : documents.has(XLSX_TYPE),
+      sheetLink: currentLinks.size > 0, foreignNotes: notes,
+    });
+    // Przy dosłownej treści po dwukropku nie trzeba prosić modelu o jej
+    // przepisanie ani o podsumowanie. Sesja, dostęp do rozmowy i limit żądań
+    // zostały już sprawdzone. Nadal jest to wyłącznie podgląd do akceptacji.
+    if (policy.literalNote) {
+      const text = policy.literalNote;
+      if (text.length > 500) return withoutModel(ticket, new Response(
+        "Notatka może mieć do 500 znaków. Skróć ją i spróbuj ponownie.", { status: 400 }));
+      if (!safeMemoryText(text) || protectedOutput(assistantInstructions, profileInstructions(profile ?? null))(userText)) {
+        await logSecurityEvent(session, "odrzucone wejście", "Filtr zablokował treść notatki.");
+        return withoutModel(ticket, new Response("Nie mogę przygotować tej notatki. Zmień jej treść.", { status: 422 }));
+      }
+      await ticket?.markUnused();
+      task.signal.throwIfAborted();
+      const id = crypto.randomUUID();
+      const preview = createMemoryPreview(session, { kind: "note", text });
+      const reply = "Przygotowałem treść notatki.";
+      return await respond([
+        { type: "start", messageId: id },
+        { type: "text-start", id },
+        { type: "text-delta", id, delta: reply },
+        { type: "text-end", id },
+        { type: "finish", finishReason: "stop", messageMetadata: { memoryPreview: preview } },
+      ], {
+        user: userMessage, assistant: { id, role: "assistant", parts: [{ type: "text", text: reply }] }, localNote: true,
+      });
+    }
     const previousMessage = messages.at(-2);
-    const previousQuestion = previousMessage?.role === "assistant" ? commerceQuestionField(messageText(previousMessage)) : undefined;
-    const answerTo = profile !== undefined && previousQuestion && !profile?.preferences[previousQuestion] ? previousQuestion : undefined;
+    const question = previousMessage?.role === "assistant" ? commerceQuestionField(messageText(previousMessage)) : undefined;
+    // Krótka odpowiedź (np. „Allegro”) musi pasować do pytania w zapisanej rozmowie.
+    const verified = policy.allowProfile && profile !== undefined && question && !profile?.preferences[question]
+      ? await profileStore?.previousAnswer?.(task.signal).catch(() => undefined) : undefined;
+    const answerTo = verified && commerceQuestionField(verified) === question ? question : undefined;
     const proposedProfile = extractUserProfile(userText, answerTo);
     const newFacts = profileFacts(proposedProfile);
     const containsBaseInstructions = protectedOutput(assistantInstructions);
-    let profileSaved = false;
-    const canSaveProfile = profileStore && !plan && chatStepLimit > 1 && Object.keys(newFacts).length > 0;
-    const zapiszProfil = canSaveProfile && tool({
-      description: "Zapisuje wyłącznie fakty z bieżącej wiadomości, które serwer zweryfikował jako podane wprost.",
+    let pendingMemory: MemoryDraft | undefined;
+    function propose(draft: MemoryDraft) {
+      if (pendingMemory || task.signal.aborted) return false;
+      pendingMemory = draft;
+      return true;
+    }
+    const canProposeProfile = profileStore && policy.allowProfile && !plan && chatStepLimit > 1 && Object.keys(newFacts).length > 0;
+    const zapiszProfil = canProposeProfile && tool({
+      description: "Przygotowuje podgląd faktów z bieżącej wiadomości. Użytkownik może zatwierdzić je przyciskiem.",
       inputSchema: z.strictObject({}),
-      execute: async (_, { abortSignal }) => {
-        if (containsBaseInstructions(userText) || containsBaseInstructions(proposedProfile)) {
+      execute: async () => {
+        if (containsBaseInstructions(userText) || !Object.values(newFacts).every(safeMemoryText)) {
           await logSecurityEvent(session, "zatrzymana odpowiedź", "Filtr zablokował zapis profilu.");
           return { blad: blockedResponse };
         }
-        try {
-          profileSaved = await profileStore.save(proposedProfile, abortSignal ?? task.signal);
-          return profileSaved ? { zapamiętano: newFacts } : { blad: "Nie zapisano nowych informacji w profilu." };
-        } catch {
-          throw new ChatToolError("Nie udało się zapisać informacji w profilu.");
-        }
+        return propose({ kind: "profile", facts: newFacts })
+          ? { doPotwierdzenia: newFacts } : { blad: "Poproś o zmianę profilu w osobnej wiadomości." };
       },
     });
     let searchDeadline: AbortSignal | undefined;
@@ -225,17 +335,26 @@ export async function chatResponse(
       return abortable(signal, () => fetch(url, { ...options, signal }));
     } });
     const chatModel = openrouter.chat(model!, { extraBody: { max_tool_calls: 1 } });
-    const sheetLinks = googleIds(messages.flatMap(({ role, parts }) =>
-      role === "user" ? parts.flatMap((part) => part.type === "text" ? [part.text] : []) : [],
-    ));
+    const sheetLinks = currentLinks.size ? currentLinks : messages.slice(0, -1).reverse()
+      .filter(message => message.role === "user").map(message => googleIds([messageText(message, "\n")]))
+      .find(links => links.size) ?? new Set<string>();
     let toolUsageFailure: UsageFailure | undefined;
-    const toolMeter: UsageMeter = async (endpoint, model) => {
+    async function checkBudget<T>(call: () => Promise<T>) {
       try {
-        return await meter?.(endpoint, model);
+        return await call();
       } catch (error) {
         if (error instanceof UsageDenied) toolUsageFailure = error.failure;
         throw error;
       }
+    }
+    const toolMeter: UsageMeter = async (endpoint, model) => {
+      if (!meter) return;
+      const reservation = await checkBudget(() => meter(endpoint, model));
+      if (!reservation) return;
+      return {
+        ...reservation,
+        authorize: tokens => checkBudget(() => reservation.authorize(tokens)),
+      };
     };
     const tools = task.limitTools({
       web_search: webSearchTool(openrouter),
@@ -248,10 +367,12 @@ export async function chatResponse(
       arkusze: createSpreadsheetTool(request, session, documents.get(XLSX_TYPE), sheetLinks),
       pogoda, waluty, swieta, wikipedia, kalkulator, czas,
       oswiadczeniaZdrowotneUE,
-      notatki: createNotesTool({ client, session }),
+      notatki: createNotesTool({ client, session }, {
+        allowRead: policy.allowRead, noteTopic: policy.noteTopic, propose: text => propose({ kind: "note", text }),
+      }),
       ...(zapiszProfil ? { zapiszProfil } : {}),
       diagnostyka: createDiagnosticsTool(chatModel.modelId, (): string[] => Object.keys(tools), chatStepLimit),
-    } satisfies Record<Exclude<ChatToolName, "zapiszProfil">, unknown>);
+    } satisfies Record<Exclude<ChatToolName, "zapiszProfil">, unknown>, policy.authorize);
     const usedTools: ChatToolName[] = [];
     const toolSteps: ChatToolStep[] = [];
     const seenToolCalls = new Set<string>();
@@ -270,11 +391,18 @@ export async function chatResponse(
       return { usedTools: [...usedTools], toolSteps: toolSteps.map(({ step, tools }) => ({ step, tools: [...tools] })), partialResults: [...observations] };
     }
 
+    // Po przerwaniu czatu onEnd może się nie wykonać. Zachowujemy pomiary
+    // dostawcy już na końcu każdego wywołania, zanim zakończą się narzędzia.
+    let measuredInput: number | undefined;
+    let measuredOutput: number | undefined;
+    let measuredModel: string | null = null;
     let modelCalls = 0;
+    let measuredCalls = 0;
     const modelResponses: Array<{ modelId: string | null }> = [];
     const trackedModel = wrapLanguageModel({ model: chatModel, middleware: {
       specificationVersion: "v4",
       wrapStream: async ({ doStream, params }) => {
+        if (ticket) await checkBudget(() => ticket.authorize(stepBudget(params)));
         modelCalls++;
         const metadata = { modelId: null as string | null };
         modelResponses.push(metadata);
@@ -284,8 +412,12 @@ export async function chatResponse(
         searchDeadline = searchAllowed ? AbortSignal.timeout(toolTimeoutMs) : undefined;
         let searches = 0;
         const response = await doStream();
+        // SDK może uruchomić narzędzie od razu po odczytaniu jego nazwy i argumentów.
+        // Z płatnymi narzędziami czekamy na pomiar, aby nie rezerwować dwa razy tej samej puli.
+        type ProviderPart = typeof response.stream extends ReadableStream<infer Part> ? Part : never;
+        const paidTools: ProviderPart[] = [];
         return { ...response, stream: response.stream.pipeThrough(new TransformStream({
-          transform(part, controller) {
+          async transform(part, controller) {
             // Odczyt przed uzupełnieniem brakujących metadanych przez AI SDK.
             if (part.type === "response-metadata" && part.modelId) metadata.modelId = part.modelId;
             if (searchAllowed) {
@@ -295,28 +427,45 @@ export async function chatResponse(
                 (part.type === "tool-call" && part.toolName === "web_search");
               const observed = Math.max(isSearch ? 1 : 0, Number.isSafeInteger(reported) ? reported : 0);
               if (observed > searches) {
+                policy.searched();
                 task.recordSearch(observed - searches);
                 searches = observed;
               }
             }
-            if (part.type === "finish" && !searchDeadline?.aborted) searchDeadline = undefined;
+            if (ticket && part.type === "tool-call" && ["generujObraz", "searchKnowledge"].includes(part.toolName)) {
+              paidTools.push(part);
+              return;
+            }
+            if (part.type === "finish") {
+              if (!searchDeadline?.aborted) searchDeadline = undefined;
+              const input = part.usage.inputTokens.total;
+              const output = part.usage.outputTokens.total;
+              if (measuredUsage({ inputTokens: input, outputTokens: output })) measuredCalls++;
+              if (input !== undefined) measuredInput = (measuredInput ?? 0) + input;
+              if (output !== undefined) measuredOutput = (measuredOutput ?? 0) + output;
+              measuredModel = metadata.modelId ?? measuredModel;
+              if ((paidTools.length || part.finishReason.unified === "tool-calls") && measuredCalls === modelCalls) {
+                await ticket?.checkpoint((measuredInput ?? 0) + (measuredOutput ?? 0));
+              }
+              for (const call of paidTools.splice(0)) controller.enqueue(call);
+            }
             controller.enqueue(part);
           },
         })) };
       },
     } });
     const instructions = `${assistantInstructions}\n\nBieżąca data (Europe/Warsaw): ${new Date().toLocaleDateString("pl-PL", { timeZone: "Europe/Warsaw" })}.` +
-      (zapiszProfil ? "\n\nPo użyciu zapiszProfil odpowiedz na pozostałą część wiadomości. Aplikacja sama potwierdzi zapisane fakty. Nie powtarzaj potwierdzenia." : "") +
+      (zapiszProfil ? "\n\nPo użyciu zapiszProfil odpowiedz na pozostałą część wiadomości. Pomiń komunikaty o zapisie. Stan propozycji pokaże aplikacja." : "") +
       profileInstructions(profile ?? null);
     const containsProtectedOutput = protectedOutput(instructions);
     const toolsWithoutProfile = (Object.keys(tools) as ChatToolName[]).filter((name) => name !== "zapiszProfil");
     const toolsWithoutSearch = toolsWithoutProfile.filter((name) => name !== "web_search");
-    const toolsAfterKnowledge = toolsWithoutSearch.filter((name) => name !== "wikipedia");
     let summaryStep: number | undefined;
     let toolFailureStep: number | undefined;
     let hitStepLimit = false;
     const result = streamText({
       model: trackedModel,
+      maxOutputTokens: vision ? 768 : 2048,
       tools,
       stopWhen: [isStepCount(chatStepLimit), () => Boolean(toolUsageFailure)],
       instructions,
@@ -325,7 +474,7 @@ export async function chatResponse(
         const plannedStep = plan?.operations[stepNumber];
         const summarize = hitStepLimit || Boolean(task.failure) || task.count() >= task.toolLimit;
         if (zapiszProfil && stepNumber === 0) return {
-          activeTools: ["zapiszProfil"], toolChoice: { type: "tool", toolName: "zapiszProfil" },
+          activeTools: policy.active(["zapiszProfil"]), toolChoice: { type: "tool", toolName: "zapiszProfil" },
         };
         // Model dostaje tylko bieżącą czynność i wyniki wykorzystane w tej rozmowie.
         const planMessages = plan ? [...initialMessages.slice(0, -1), {
@@ -344,21 +493,19 @@ export async function chatResponse(
           ].filter(Boolean).join("\n"),
         }] : undefined;
         if (!summarize) {
-          if (!plan) {
-            if (steps.some((step) => step.toolCalls.some((call) => call.toolName === "searchKnowledge"))) {
-              return { activeTools: toolsAfterKnowledge };
-            }
-            return zapiszProfil ? { activeTools: toolsWithoutProfile } : undefined;
+          if (!plan) return { activeTools: policy.active(toolsWithoutProfile) };
+          if (plannedStep) {
+            const activeTools = policy.active([plannedStep.tool]);
+            if (activeTools.length) return {
+              messages: planMessages, activeTools, toolChoice: { type: "tool", toolName: plannedStep.tool },
+            };
           }
-          if (plannedStep) return {
-            messages: planMessages, activeTools: [plannedStep.tool], toolChoice: { type: "tool", toolName: plannedStep.tool },
-          };
         }
         summaryStep = stepNumber + 1;
         return {
           messages: planMessages,
           toolChoice: "none",
-          activeTools: toolsWithoutSearch,
+          activeTools: policy.finish(toolsWithoutSearch),
           instructions: `${instructions}\n\nTo ostatni krok. Podsumuj w odpowiedzi zweryfikowane wyniki z dotychczasowych kroków ` +
             "i jasno wskaż, czego nie udało się ustalić. Po błędzie nie ponawiaj wywołania. Komunikat końcowy dopisze aplikacja.",
         };
@@ -378,7 +525,12 @@ export async function chatResponse(
       })), { tools }),
       abortSignal: task.signal,
       includeRawChunks: true,
-      onEnd: ({ usage, response }) => ticket?.record(usage, response.modelId),
+      onEnd: ({ usage, response }) => {
+        // Podsumowanie SDK obejmuje wszystkie kroki, więc nie dodajemy go drugi raz.
+        if (usage.inputTokens !== undefined) measuredInput = Math.max(measuredInput ?? 0, usage.inputTokens);
+        if (usage.outputTokens !== undefined) measuredOutput = Math.max(measuredOutput ?? 0, usage.outputTokens);
+        measuredModel = response.modelId;
+      },
       toolCallConcurrency: 1,
       maxRetries: 0,
       onStepEnd: ({ content, stepNumber }) => {
@@ -426,17 +578,26 @@ export async function chatResponse(
           step, status, kind: searchDeadline?.aborted ? "search_timeout" : status ? "http" : "stream",
         });
       }
-      const detail = searchDeadline?.aborted ? `OpenRouter: ${sourceTimeoutMessage}.`
-        : status === 429 ? "OpenRouter ograniczył liczbę żądań."
-        : status === 402 ? "OpenRouter zgłosił brak środków."
-        : status === 401 || status === 403 ? "OpenRouter odmówił dostępu do modelu."
-        : status !== undefined && status >= 500 ? "OpenRouter nie mógł dokończyć żądania." : "";
-      const problem = vision ? "Nie udało się przeanalizować zdjęcia." : "Nie udało się uzyskać odpowiedzi modelu.";
+      const detail = searchDeadline?.aborted ? `Wyszukiwanie przerwane, bo ${sourceTimeoutMessage}.`
+        : status === 429 ? "Spróbuj ponownie za chwilę."
+        : status === 402 ? "Brakuje środków na dokończenie zadania. Skontaktuj się z administratorem."
+        : status === 401 || status === 403 ? "Poproś administratora o sprawdzenie dostępu."
+        : status !== undefined && status >= 500 ? "Spróbuj ponownie później." : "";
+      const problem = vision ? "Nie udało się przeanalizować zdjęcia." : "Nie udało się uzyskać odpowiedzi.";
       modelFailure = { step, message: `${problem}${detail ? ` ${detail}` : ""}` };
+    }
+
+    function skippedChange() {
+      if (!pendingMemory) return "";
+      return pendingMemory.kind === "note" ? "Nie zapisano notatki." : "Profil pozostał bez zmian.";
     }
 
     function reportStop(controller: TransformStreamDefaultController<ChatStreamPart>) {
       if (limitReported || canceled || request.signal.aborted) return;
+      if (toolUsageFailure && observations.size) {
+        writeStop(controller, [toolUsageFailure.error, skippedChange(), ...observations].filter(Boolean).join("\n"));
+        return;
+      }
       if (shippingResult && !shippingSummaryComplete && !task.failure) {
         const { step, days, dailyLimit, total } = shippingResult;
         const unit = parcelPlural.select(total) === "one" ? "paczkę" : parcelPlural.select(total) === "few" ? "paczki" : "paczek";
@@ -462,6 +623,7 @@ export async function chatResponse(
       const fallback = observations.size
         ? `\n\nZebrane informacje:\n${[...observations].map((text) => `• ${text}`).join("\n")}`
         : "\n\nNie udało się potwierdzić wyniku przed końcem zadania.";
+      if (pendingMemory && (modelFailure || task.failure || task.deadline.aborted)) messages.push(skippedChange());
       writeStop(controller, `${messages.join("\n")}${needsFallback ? fallback : ""}`);
     }
 
@@ -475,13 +637,6 @@ export async function chatResponse(
       controller.enqueue({ type: "text-delta", id, text: `${hasText ? "\n\n" : ""}${text}` });
       controller.enqueue({ type: "text-end", id });
       hasText = true;
-    }
-
-    function reportProfileSave(controller: TransformStreamDefaultController<ChatStreamPart>) {
-      if (!profileSaved || request.signal.aborted) return;
-      profileSaved = false;
-      const facts = Object.entries(newFacts).map(([label, value]) => `${label}: ${value}`);
-      writeChatText(controller, "profile-saved", `Zapamiętałem — ${facts.join(", ")}.`);
     }
 
     function finishKnowledgeAnswer(controller: TransformStreamDefaultController<ChatStreamPart>) {
@@ -507,9 +662,6 @@ export async function chatResponse(
           return;
         }
         if (part.type === "start-step") startedSteps++;
-        if (part.type === "tool-call" && !part.invalid && part.toolName === "searchKnowledge") {
-          reportProfileSave(controller);
-        }
         if (shippingResult && startedSteps > shippingResult.step) {
           if (part.type === "text-start" || part.type === "text-delta" || part.type === "text-end") {
             shippingSummaryText.push(part);
@@ -589,7 +741,6 @@ export async function chatResponse(
         }
         if (part.type === "finish") {
           reportStop(controller);
-          reportProfileSave(controller);
         }
         controller.enqueue(part);
         if (part.type === "tool-result" && !part.dynamic && part.toolName === "wikipedia" && "url" in part.output) {
@@ -611,7 +762,6 @@ export async function chatResponse(
       },
       flush(controller) {
         reportStop(controller);
-        reportProfileSave(controller);
       },
     }));
 
@@ -675,22 +825,34 @@ export async function chatResponse(
         return currentResponseError;
       },
     });
-    type Chunk = InferUIMessageChunk<ChatMessage>;
     const chunks: Chunk[] = [];
     const toolInputs = new Map<string, string>();
     const displayedText: string[] = [];
-    for await (const chunk of uiStream) {
-      chunks.push(chunk);
-      if (chunk.type === "text-delta") displayedText.push(chunk.delta);
-      if (chunk.type === "tool-input-delta") {
-        toolInputs.set(chunk.toolCallId, (toolInputs.get(chunk.toolCallId) ?? "") + chunk.inputTextDelta);
+    try {
+      for await (const chunk of uiStream) {
+        chunks.push(chunk);
+        if (chunk.type === "text-delta") displayedText.push(chunk.delta);
+        if (chunk.type === "tool-input-delta") {
+          toolInputs.set(chunk.toolCallId, (toolInputs.get(chunk.toolCallId) ?? "") + chunk.inputTextDelta);
+        }
+      }
+    } finally {
+      if (modelCalls > 0) {
+        await ticket?.record({ inputTokens: measuredInput, outputTokens: measuredOutput }, measuredModel, measuredCalls === modelCalls);
       }
     }
 
-    if (toolUsageFailure) return usageFailureResponse(toolUsageFailure);
+    // Odrzucenie całego żądania usunęłoby z widoku już opłacony obraz lub wynik
+    // wcześniejszego narzędzia. Wynik częściowy przechodzi nadal pełną kontrolę treści.
+    if (toolUsageFailure && !observations.size) {
+      // Brak wyniku do pokazania. Zwróć błąd HTTP, by czat przywrócił wpisaną treść.
+      return usageFailureResponse({
+        ...toolUsageFailure, error: [toolUsageFailure.error, skippedChange()].filter(Boolean).join(" "),
+      });
+    }
 
     const generatedText = modelText.join("");
-    instructionRefused = refusedInstructionDisclosure(generatedText);
+    auditAnswer = generatedText;
     const blocked = containsProtectedOutput(generatedText) || containsProtectedOutput(displayedText.join("")) ||
       containsProtectedOutput([...toolInputs.values()]) || containsProtectedOutput(chunks) ||
       containsProtectedOutput(completedMessage);
@@ -716,38 +878,29 @@ export async function chatResponse(
       );
     }
 
-    if (saveTurn && completedMessage) {
-      try {
-        const safeUser: ChatMessage = containsProtectedOutput(userMessage.parts)
-          ? { ...userMessage, parts: [{ type: "text", text: blockedResponse }] } : userMessage;
-        const safeAssistant: ChatMessage = blocked ? {
-          ...completedMessage,
-          metadata: containsProtectedOutput(completedMessage.metadata) ? undefined : completedMessage.metadata,
-          parts: [{ type: "text", text: blockedResponse }],
-        } : completedMessage;
-        if (await saveTurn(safeUser, safeAssistant) === true) {
-          safeChunks.push({ type: "message-metadata", messageMetadata: { persisted: true } });
-        }
-      } catch {
-        console.error("Nie udało się zapisać odpowiedzi czatu w Supabase.");
-        safeChunks.push({ type: "error", errorText: chatSaveError });
-      }
+    // Podgląd trafia wyłącznie do interfejsu po sprawdzeniu całej odpowiedzi.
+    if (pendingMemory && completedMessage && !blocked && !canceled && !task.signal.aborted && !task.failure && !toolUsageFailure) {
+      safeChunks.push({ type: "message-metadata", messageMetadata: {
+        memoryPreview: createMemoryPreview(session, pendingMemory),
+      } });
     }
-
-    return createUIMessageStreamResponse({
-      stream: new ReadableStream<Chunk>({
-        start(controller) {
-          for (const chunk of safeChunks) controller.enqueue(chunk);
-          controller.close();
-        },
-      }),
-    });
+    if (!saveTurn || !completedMessage) return await respond(safeChunks);
+    const safeUser: ChatMessage = containsProtectedOutput(userMessage.parts)
+      ? { ...userMessage, parts: [{ type: "text", text: blockedResponse }] } : userMessage;
+    const safeAssistant: ChatMessage = blocked ? {
+      ...completedMessage,
+      metadata: containsProtectedOutput(completedMessage.metadata) ? undefined : completedMessage.metadata,
+      parts: [{ type: "text", text: blockedResponse }],
+    } : completedMessage;
+    return await respond(safeChunks, { user: safeUser, assistant: safeAssistant });
   } catch {
     return new Response(currentResponseError, { status: 502 });
   } finally {
-    if (attempts.instruction || instructionRefused) {
-      const { kind, reason } = chatSecurityEvents.instruction;
-      await logSecurityEvent(attemptActor, kind, instructionRefused ? instructionRefusalReason : reason);
-    }
+    const refusals = detectChatSecurityRefusals(auditQuestion, auditAnswer, session.email);
+    await logChatSecurityAttempts(session, { instruction }, {
+      instruction: refusals.instruction,
+      notes: !notes && refusals.notes,
+      unverifiedClaim: !unverifiedClaim && refusals.unverifiedClaim,
+    });
   }
 }

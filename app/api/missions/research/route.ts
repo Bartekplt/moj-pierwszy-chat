@@ -4,7 +4,8 @@ import { z } from "zod";
 import { getChatModelId, webSearchTool } from "../../../../lib/model.ts";
 import { researchTopicLimit, type ResearchResult } from "../../../../lib/research-mission.ts";
 import { requestUser } from "../../../../lib/server/auth.ts";
-import { reserveUsage, usageFailureResponse } from "../../../../lib/server/rate-limit.ts";
+import { withoutModel, reserveUsage, usageFailureResponse, UsageDenied } from "../../../../lib/server/rate-limit.ts";
+import { budgetedModel } from "../../../../lib/server/model-budget.ts";
 import { isSameOrigin } from "../../../../lib/server/origin.ts";
 
 export const runtime = "nodejs";
@@ -24,16 +25,17 @@ export async function POST(request: Request) {
   if ("status" in ticket) return usageFailureResponse(ticket);
 
   const parsed = input.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) return json({ error: `Wpisz temat o długości od 1 do ${researchTopicLimit} znaków.` }, 400);
+  if (!parsed.success) return withoutModel(ticket, json({ error: `Wpisz temat o długości od 1 do ${researchTopicLimit} znaków.` }, 400));
 
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   const model = getChatModelId();
-  if (!apiKey || !model) return json({ error: "Wyszukiwanie jest chwilowo niedostępne." }, 503);
+  if (!apiKey || !model) return withoutModel(ticket, json({ error: "Wyszukiwanie jest chwilowo niedostępne." }, 503));
 
   try {
     const openrouter = createOpenRouter({ apiKey });
     const result = await generateText({
-      model: openrouter.chat(model, { extraBody: { max_tool_calls: 1 } }),
+      model: budgetedModel(openrouter.chat(model, { extraBody: { max_tool_calls: 1 } }), ticket),
+      maxOutputTokens: 1024,
       tools: { web_search: webSearchTool(openrouter) },
       instructions: [
         "Twoim zadaniem jest przeszukać internet na podany temat i przygotować krótkie podsumowanie po polsku.",
@@ -64,7 +66,8 @@ export async function POST(request: Request) {
     }
 
     return json({ summary, sources: [...sources.values()] });
-  } catch {
+  } catch (error) {
+    if (error instanceof UsageDenied) return usageFailureResponse(error.failure);
     return json({ error: "Wyszukiwanie nie powiodło się. Spróbuj ponownie." }, 502);
   }
 }

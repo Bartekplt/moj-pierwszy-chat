@@ -1,12 +1,11 @@
-import Link from "next/link";
+import Panel, { NoAccess, panelSession } from "../panel";
 import styles from "./security.module.css";
-import { formatBriefingTime } from "../../../lib/briefing.ts";
-import { canManageKnowledge } from "../../../lib/server/admin.ts";
-import { pageAuth } from "../../../lib/server/page-auth.ts";
-import { loadSecurityOverview, logSecurityEvent } from "../../../lib/server/security-store.ts";
+import { displayTime } from "../../display-time";
+import { loadSecurityOverview } from "../../../lib/server/security-store.ts";
+import { todayTokenGaps } from "../../../lib/server/admin-data.ts";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Bezpieczeństwo | Mój chatbot" };
+export const metadata = { title: "Bezpieczeństwo | Boguś" };
 
 const numbers = new Intl.NumberFormat("pl-PL");
 
@@ -22,29 +21,24 @@ function remainingTime(seconds: number) {
 }
 
 export default async function SecurityPage() {
-  const { session } = await pageAuth();
-  const allowed = session && canManageKnowledge(session);
-  if (!allowed) await logSecurityEvent(session, "brak dostępu", "Próba otwarcia panelu bezpieczeństwa.");
-  const overview = allowed ? await loadSecurityOverview(session).catch(() => null) : null;
+  const session = await panelSession("security");
+  if (!session) return <NoAccess />;
+  const [overview, gaps] = await Promise.all([
+    loadSecurityOverview(session).catch(() => null),
+    todayTokenGaps(session).catch(() => null),
+  ]);
 
   return (
-    <main className={`workspace ${styles.panel}`}>
-      <header className={`chat-header history-header ${styles.header}`}>
-        <div className="brand">
-          <span className="chat-mark" aria-hidden="true" />
-          <h1>Bezpieczeństwo</h1>
-        </div>
-        <Link className="workspace-link" href="/" prefetch={false}>Wróć do czatu</Link>
-      </header>
-      {!allowed ? <p role="alert">Brak dostępu</p> : !overview ? (
-        <p role="alert">Nie udało się wczytać panelu bezpieczeństwa. Spróbuj ponownie.</p>
+    <Panel active="security">
+      {!overview ? (
+        <p className="error" role="alert">Nie udało się wczytać panelu bezpieczeństwa. Spróbuj ponownie.</p>
       ) : (
         <div className={styles.sections}>
           <section aria-labelledby="security-period" className={styles.period}>
-            <h2 id="security-period">Bieżący dzień rozliczeniowy</h2>
-            <p>Od <time dateTime={overview.period.startsAt}>{formatBriefingTime(overview.period.startsAt)}</time>.</p>
-            <p>Do odnowienia zostało {remainingTime(overview.period.remainingSeconds)}.
-              {" "}Limit odnowi się <time dateTime={overview.period.endsAt}>{formatBriefingTime(overview.period.endsAt)}</time>.
+            <h2 id="security-period">Dzisiejsze limity</h2>
+            <p>Od <time dateTime={overview.period.startsAt}>{displayTime(overview.period.startsAt)}</time> czasu polskiego.</p>
+            <p>Do odnowienia limitu pozostało {remainingTime(overview.period.remainingSeconds)}.
+              {" "}Nowy okres zacznie się <time dateTime={overview.period.endsAt}>{displayTime(overview.period.endsAt)}</time>.
             </p>
           </section>
           <section aria-labelledby="security-logs">
@@ -57,11 +51,12 @@ export default async function SecurityPage() {
                     {(event.user_email || event.user_id || event.kind === "brak dostępu") &&
                       <span className={styles.detail}>{accountLabel(event)}</span>}
                   </div>
-                  <time className={styles.detail} dateTime={event.created_at}>{formatBriefingTime(event.created_at)}</time>
+                  <time className={styles.detail} dateTime={event.created_at}>{displayTime(event.created_at)}</time>
                 </div>
-                <p>{event.reason}</p>
+                <p>{event.reason === "Nieprawidłowe dane JSON w żądaniu agenta."
+                  ? "Nie udało się odczytać danych przesłanych do Bogusia." : event.reason}</p>
               </li>)}
-            </ul> : <p>Brak zdarzeń.</p>}
+            </ul> : <p>Nie ma jeszcze zdarzeń. Nowe wpisy zobaczysz tutaj po odświeżeniu strony.</p>}
           </section>
           <section aria-labelledby="security-alerts">
             <h2 id="security-alerts">Dzisiejsze alerty</h2>
@@ -69,33 +64,36 @@ export default async function SecurityPage() {
               {overview.alerts.map((alert) => <li key={`${alert.user_id}:${alert.kind}`}>
                 <div className={styles.entryHeader}>
                   <strong>{accountLabel(alert)}</strong>
-                  <time className={styles.detail} dateTime={alert.created_at}>{formatBriefingTime(alert.created_at)}</time>
+                  <time className={styles.detail} dateTime={alert.created_at}>{displayTime(alert.created_at)}</time>
                 </div>
                 <p>{alert.kind}</p>
               </li>)}
               {overview.warnings.map((warning) => <li key={`${warning.user_id}:80%`}>
                 <div className={styles.entryHeader}>
                   <strong>{accountLabel(warning)}</strong>
-                  <time className={styles.detail} dateTime={warning.created_at}>{formatBriefingTime(warning.created_at)}</time>
+                  <time className={styles.detail} dateTime={warning.created_at}>{displayTime(warning.created_at)}</time>
                 </div>
-                <p>Zużyto co najmniej 80% limitu dziennego ({numbers.format(warning.tokens)} tokenów).</p>
+                <p>Zużyto co najmniej 80% limitu dziennego ({numbers.format(warning.tokens)} tokenów).
+                  {gaps?.has(warning.user_id) && " Niepełne dane."}</p>
               </li>)}
             </ul> : <p>Dziś nie odnotowano ostrzeżeń ani przekroczeń limitu.</p>}
           </section>
           <section aria-labelledby="security-usage">
             <h2 id="security-usage">Największe zużycie tokenów dzisiaj</h2>
+            {!gaps && <p className="error" role="alert">Nie udało się sprawdzić kompletności pomiarów.</p>}
+            {!!gaps?.size && !!overview.leaders.length && <p>Niepełne dane. Ranking obejmuje tylko zapisane pomiary.</p>}
             {overview.leaders.length ? <ol className={styles.list}>
               {overview.leaders.map((user) => <li key={user.user_id}>
                 <div className={styles.entryHeader}>
                   <strong>{accountLabel(user)}</strong>
-                  <span>{numbers.format(user.tokens)} tokenów łącznie</span>
+                  <span>{numbers.format(user.tokens)} tokenów{gaps?.has(user.user_id) && " · niepełne dane"}</span>
                 </div>
                 <p className={styles.detail}>Wejście {numbers.format(user.input_tokens)} · wyjście {numbers.format(user.output_tokens)}</p>
               </li>)}
-            </ol> : <p>Dziś nie zarejestrowano użycia tokenów.</p>}
+            </ol> : <p>{!gaps || gaps.size ? "Zużycie tokenów · brak danych" : "Dziś nie zarejestrowano użycia tokenów."}</p>}
           </section>
         </div>
       )}
-    </main>
+    </Panel>
   );
 }

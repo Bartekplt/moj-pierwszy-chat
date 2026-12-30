@@ -1,10 +1,10 @@
-import Link from "next/link";
+import WorkspaceHeader from "../workspace-header";
 import BriefingEntry from "../briefing-entry";
-import { briefingStore, BriefingError } from "../../lib/server/briefing-store.ts";
+import { briefingStore } from "../../lib/server/briefing-store.ts";
 import { requirePageSession } from "../../lib/server/page-auth.ts";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Poranny briefing | Mój chatbot" };
+export const metadata = { title: "Poranny briefing | Boguś" };
 
 export default async function BriefingPage() {
   await requirePageSession("/briefing");
@@ -13,22 +13,21 @@ export default async function BriefingPage() {
   let error;
   try {
     briefing = await briefingStore().latest();
-  } catch (cause) {
-    error = cause instanceof BriefingError ? cause.message : "Nie udało się odczytać porannego briefingu.";
+  } catch {
+    error = "Nie udało się wczytać porannego briefingu. Odśwież stronę, aby spróbować ponownie.";
   }
 
   return (
     <main className="workspace missions-workspace">
-      <header className="chat-header history-header">
-        <div className="brand">
-          <span className="chat-mark" aria-hidden="true" />
-          <h1>Poranny briefing</h1>
-        </div>
-        <Link className="workspace-link" href="/" prefetch={false}>Wróć do czatu</Link>
-      </header>
+      <WorkspaceHeader />
+      <div className="workspace-title">
+        <h1>Poranny briefing</h1>
+      </div>
       {briefing ? (
-        <BriefingEntry briefing={briefing} />
-      ) : <p>{error ?? "Nie ma jeszcze porannego briefingu."}</p>}
+        <div className="analysis-panel"><BriefingEntry briefing={briefing} /></div>
+      ) : error ? <p className="error" role="alert">{error}</p> : (
+        <p className="history-empty">Pierwsze podsumowanie pojawi się tutaj, gdy Boguś je przygotuje. Zajrzyj ponownie rano.</p>
+      )}
     </main>
   );
 }

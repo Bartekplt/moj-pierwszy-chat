@@ -1,3 +1,4 @@
+import { budgetedModel } from "./model-budget.ts";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { APICallError, generateText } from "ai";
 
@@ -16,7 +17,7 @@ export async function generateConversationTitle(user: string, assistant: string,
   try {
     const ticket = await meter("conversation-title", model);
     const { text, finishReason } = await generateText({
-      model: createOpenRouter({ apiKey }).chat(model),
+      model: budgetedModel(createOpenRouter({ apiKey }).chat(model), ticket),
       instructions: "Nadaj rozmowie polski tytuł składający się z 3–5 słów. " +
         "Pisz rzeczowo, jak asystent właściciela sklepu internetowego z suplementami. " +
         "Nazwij konkretny cel rozmowy, np. Marża po prowizji Allegro. " +

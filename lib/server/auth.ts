@@ -1,6 +1,7 @@
 import { createServerClient, parseCookieHeader, serializeCookieHeader, type CookieMethodsServer } from "@supabase/ssr";
 import type { Database } from "../supabase.ts";
 import { authConfig, authCookieOptions } from "../auth/config.ts";
+import { accountBlocked } from "./admin.ts";
 
 export const authConfigurationError = "Brak konfiguracji logowania Supabase.";
 
@@ -19,7 +20,8 @@ export type UserDatabase = NonNullable<ReturnType<typeof authClient>>;
 
 export type AuthSession = { userId: string; sessionId: string; email?: string; hasGoogleIdentity?: boolean };
 
-export async function verifiedSession(client: ReturnType<typeof authClient>): Promise<AuthSession | null> {
+// Tylko wstępna kontrola w proxy. Sam podpis tokenu nie potwierdza stanu konta.
+export async function verifiedClaims(client: ReturnType<typeof authClient>): Promise<AuthSession | null> {
   if (!client) return null;
   try {
     const { data, error } = await client.auth.getClaims();
@@ -30,6 +32,22 @@ export async function verifiedSession(client: ReturnType<typeof authClient>): Pr
       email: typeof claims.email === "string" ? claims.email : undefined,
       hasGoogleIdentity: claims.app_metadata?.provider === "google" ||
         (Array.isArray(claims.app_metadata?.providers) && claims.app_metadata.providers.includes("google")) };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifiedSession(client: ReturnType<typeof authClient>): Promise<AuthSession | null> {
+  const claims = await verifiedClaims(client);
+  if (!client || !claims) return null;
+  try {
+    const { data: { user }, error } = await client.auth.getUser();
+    if (error || !user || user.id !== claims.userId || user.is_anonymous || user.deleted_at ||
+        accountBlocked(user.banned_until)) return null;
+    // Po zmianie adresu sam stary token nie daje dostępu do panelu.
+    const confirmed = user.email_confirmed_at && user.email &&
+      user.email.toLowerCase() === claims.email?.toLowerCase();
+    return { ...claims, email: confirmed ? user.email : undefined };
   } catch {
     return null;
   }

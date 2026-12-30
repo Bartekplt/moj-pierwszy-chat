@@ -10,6 +10,12 @@ function hideProtectedScreen() {
   document.documentElement.dataset.protectedScreenHidden = "true";
 }
 
+// Ostrzeżenie o szkicu nie może zatrzymać wyjścia po wygaśnięciu sesji.
+export function redirectExpiredSession(destination: "/" | "/login") {
+  hideProtectedScreen();
+  window.location.replace(destination);
+}
+
 export function leaveProtectedScreen() {
   hideProtectedScreen();
   try {
@@ -35,8 +41,7 @@ export default function SessionScreen() {
 
     function signOutOtherTabs(event: StorageEvent) {
       if (event.key !== logoutEvent || !event.newValue) return;
-      hideProtectedScreen();
-      window.location.replace("/login");
+      redirectExpiredSession("/login");
     }
 
     window.addEventListener("pagehide", hideProtectedScreen);

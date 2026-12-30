@@ -3,6 +3,7 @@ import { JWT } from "google-auth-library";
 import { z } from "zod";
 import { cellValue, changeRange, GOOGLE_PREVIEW, sheetChange, sheetRange, spreadsheetId, type SheetChange } from "../spreadsheets.ts";
 import type { AuthSession } from "./auth.ts";
+import { isAdminEmail } from "./admin.ts";
 import { SpreadsheetError } from "./spreadsheet-error.ts";
 
 const confirmationLifetime = 5 * 60_000;
@@ -20,14 +21,33 @@ const metadataResult = z.object({
     z.object({ rowCount: z.number(), columnCount: z.number() }).optional() }) })).default([]),
 });
 
-function connection(id: string) {
+const sheetAccess = z.record(z.uuid(), z.record(spreadsheetId, z.enum(["read", "write"])));
+type SheetAccess = "read" | "write";
+class SheetAccessDenied extends SpreadsheetError {}
+
+function hasSheetAccess(session: AuthSession, id: string, operation: SheetAccess) {
+  const allowed = process.env.GOOGLE_SHEETS_ALLOWED_IDS?.split(/[\s,]+/);
+  if (!session?.userId || !spreadsheetId.safeParse(id).success || !allowed?.includes(id)) return false;
+
+  const config = process.env.GOOGLE_SHEETS_ACCESS_JSON;
+  // Brak mapy pozwala tylko potwierdzonemu administratorowi czytać arkusze.
+  // Jeśli mapa istnieje, obowiązuje każde konto. Błąd zamyka dostęp.
+  if (config === undefined) return operation === "read" && isAdminEmail(session.email);
+  try {
+    const parsed = sheetAccess.safeParse(JSON.parse(config));
+    const grant = parsed.data?.[session.userId]?.[id];
+    return grant === "write" || (operation === "read" && grant === "read");
+  } catch {
+    return false;
+  }
+}
+
+function connection() {
   const email = process.env.GOOGLE_SHEETS_CLIENT_EMAIL?.trim();
   const key = process.env.GOOGLE_SHEETS_PRIVATE_KEY?.replace(/\\n/g, "\n").trim();
-  const allowed = process.env.GOOGLE_SHEETS_ALLOWED_IDS?.split(/[\s,]+/).filter(Boolean);
-  if (!email || !key || !allowed?.length) {
-    throw new SpreadsheetError("Google Sheets nie jest jeszcze połączone. Skonfiguruj konto usługi i listę arkuszy na serwerze.");
+  if (!email || !key) {
+    throw new SpreadsheetError("Boguś nie ma jeszcze połączenia z Google Sheets. Poproś administratora o dostęp.");
   }
-  if (!spreadsheetId.safeParse(id).success || !allowed.includes(id)) throw new SpreadsheetError("Ten arkusz nie został udostępniony agentowi.");
   return new JWT({ email, key, scopes: [authScope] });
 }
 
@@ -36,16 +56,19 @@ function rangeUrl(id: string, karta: string, zakres: string) {
   return new URL(`${api}/${id}/values/${encodeURIComponent(a1)}`);
 }
 
-export function openGoogleSheet(id: string, signal?: AbortSignal) {
-  const auth = connection(id);
+function openGoogleSheet(session: AuthSession, id: string, operation: SheetAccess, signal?: AbortSignal) {
   let token: Promise<string> | undefined;
 
   async function call(url: URL, options?: { method: "PUT"; body: string }): Promise<unknown> {
     signal?.throwIfAborted();
-    token ??= auth.getAccessToken().then(({ token }) => {
+    // Podgląd i sprawdzenie poprzednich wartości także wymagają prawa zapisu.
+    if (!hasSheetAccess(session, id, options?.method === "PUT" ? "write" : operation)) {
+      throw new SheetAccessDenied("Nie masz uprawnień do tej operacji w arkuszu. Poproś administratora o dostęp.");
+    }
+    token ??= connection().getAccessToken().then(({ token }) => {
       if (!token) throw new SpreadsheetError("Brak tokenu Google");
       return token;
-    }).catch(() => { throw new SpreadsheetError("Nie udało się zalogować do Google Sheets. Sprawdź konfigurację konta usługi."); });
+    }).catch(() => { throw new SpreadsheetError("Nie udało się połączyć z Google Sheets. Poproś administratora o sprawdzenie dostępu."); });
     const response = await fetch(url, {
       ...options,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
@@ -54,10 +77,10 @@ export function openGoogleSheet(id: string, signal?: AbortSignal) {
       headers: { Authorization: `Bearer ${await token}`, "Content-Type": "application/json" },
     }).catch(() => { throw new SpreadsheetError("Nie udało się połączyć z Google Sheets. Spróbuj ponownie."); });
     if (response.status === 403 || response.status === 404) {
-      throw new SpreadsheetError("Google nie udostępnia tego arkusza kontu usługi. Sprawdź uprawnienia.");
+      throw new SpreadsheetError("Boguś nie ma dostępu do tego arkusza. Poproś administratora o jego udostępnienie.");
     }
-    if (!response.ok) throw new SpreadsheetError("Google Sheets odrzuciło żądanie. Sprawdź nazwę karty, zakres i dostęp.");
-    return response.json().catch(() => { throw new SpreadsheetError("Google Sheets zwróciło nieprawidłową odpowiedź."); });
+    if (!response.ok) throw new SpreadsheetError("Sprawdź nazwę karty, zakres komórek i dostęp do arkusza.");
+    return response.json().catch(() => { throw new SpreadsheetError("Nie udało się odczytać odpowiedzi z Google Sheets. Sprawdź arkusz przed kolejną próbą."); });
   }
 
   return {
@@ -99,6 +122,11 @@ export function openGoogleSheet(id: string, signal?: AbortSignal) {
   };
 }
 
+export function readGoogleSheet(session: AuthSession, id: string, signal?: AbortSignal) {
+  const { list, values } = openGoogleSheet(session, id, "read", signal);
+  return { list, values };
+}
+
 function valuesHash(values: unknown) {
   return createHash("sha256").update(JSON.stringify(values)).digest("hex");
 }
@@ -113,11 +141,11 @@ function signSheetConfirmation(secret: string, session: AuthSession, payload: st
     .update(session.userId).update("\0").update(session.sessionId).update("\0").update(payload).digest();
 }
 
-export async function prepareGoogleWrite(session: AuthSession | undefined, change: SheetChange, signal?: AbortSignal) {
+export async function prepareGoogleWrite(session: AuthSession, change: SheetChange, signal?: AbortSignal) {
   const secret = confirmationKey();
-  if (!session || !secret) throw new SpreadsheetError("Brak konfiguracji potwierdzania zmian w Google Sheets.");
+  if (!session || !secret) throw new SpreadsheetError("Zapisywanie zmian w Google Sheets jest niedostępne. Skontaktuj się z administratorem.");
   if (!changeRange(change.zakres, change.wartosci)) throw new SpreadsheetError("Wartości muszą odpowiadać zakresowi, maksymalnie 50 komórek.");
-  const sheet = openGoogleSheet(change.id, signal);
+  const sheet = openGoogleSheet(session, change.id, "write", signal);
   const [{ nazwa }, przed] = await Promise.all([sheet.list(), sheet.values(change.karta, change.zakres, true)]);
   const payload = Buffer.from(JSON.stringify({
     expiration: Date.now() + confirmationLifetime, change, beforeHash: valuesHash(przed),
@@ -137,7 +165,7 @@ export async function googleWriteResponse(request: Request, body: object, sessio
   if (!match) return error(expired, 400);
   const signature = Buffer.from(match[2], "base64url");
   const secret = confirmationKey();
-  if (!secret) return error("Brak konfiguracji potwierdzania zmian w Google Sheets.", 503);
+  if (!secret) return error("Zapisywanie zmian w Google Sheets jest niedostępne. Skontaktuj się z administratorem.", 503);
   if (!timingSafeEqual(signature, signSheetConfirmation(secret, session, match[1]))) return error(expired, 400);
   let result: z.infer<typeof confirmation>;
   try {
@@ -148,13 +176,14 @@ export async function googleWriteResponse(request: Request, body: object, sessio
   if (result.expiration <= Date.now() || !changeRange(result.change.zakres, result.change.wartosci)) return error(expired, 400);
   try {
     const { id, karta, zakres } = result.change;
-    const sheet = openGoogleSheet(id, request.signal);
+    const sheet = openGoogleSheet(session, id, "write", request.signal);
     if (valuesHash(await sheet.values(karta, zakres, true)) !== result.beforeHash) {
       return error("Komórki zmieniły się od przygotowania podglądu. Poproś agenta o nowy podgląd.", 409);
     }
     const count = await sheet.update(result.change);
     return Response.json({ updatedCells: count }, { headers: { "Cache-Control": "no-store" } });
   } catch (failure) {
+    if (failure instanceof SheetAccessDenied) return error(failure.message, 403);
     return error(failure instanceof SpreadsheetError ? failure.message : "Nie udało się zapisać zmian w Google Sheets.", 502);
   }
 }

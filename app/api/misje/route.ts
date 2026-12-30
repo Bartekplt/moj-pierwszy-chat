@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { comparisonCriteriaHint, inventoryInputLimit, missions, parseComparisonCriteria, type CompletedMissionResult } from "../../../lib/missions.ts";
 import { getChatModelId } from "../../../lib/model.ts";
+import { inventoryUsageEndpoint } from "../../../lib/token-coverage.ts";
 import { requestUser } from "../../../lib/server/auth.ts";
 import { InventoryInputError, runInventoryMission } from "../../../lib/server/inventory-mission.ts";
-import { reserveUsage, usageFailureResponse, usageMeter, UsageDenied } from "../../../lib/server/rate-limit.ts";
+import { withoutModel, reserveUsage, usageFailureResponse, usageMeter, UsageDenied } from "../../../lib/server/rate-limit.ts";
 import { isSameOrigin } from "../../../lib/server/origin.ts";
 import { ComparisonSearchTimeout, runComparison, runMission } from "../../../lib/server/run-mission.ts";
 
@@ -20,14 +21,17 @@ export async function POST(request: Request) {
   const auth = await requestUser(request);
   if (!auth) return json({ error: "Zaloguj się ponownie, żeby uruchomić misję." }, 401);
   if (!isSameOrigin(request)) return json({ error: "Niedozwolone pochodzenie żądania." }, 403);
-  const ticket = await reserveUsage(auth.session, "missions", getChatModelId());
+  const parsed = input.safeParse(await request.json().catch(() => null));
+  const mission = parsed.success ? missions.find(({ id }) => id === parsed.data.missionId) : undefined;
+  // Rodzaj misji ustala serwer. Każda próba nadal podlega wspólnym limitom,
+  // również wtedy, gdy dane okażą się nieprawidłowe.
+  const ticket = mission?.kind === "inventory"
+    ? await reserveUsage(auth.session, inventoryUsageEndpoint)
+    : await reserveUsage(auth.session, "missions", getChatModelId());
   if ("status" in ticket) return usageFailureResponse(ticket);
 
-  const parsed = input.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) return json({ error: "Nie udało się odczytać danych misji." }, 400);
-
-  const mission = missions.find(({ id }) => id === parsed.data.missionId);
-  if (!mission) return json({ error: "Wybierz dostępną misję." }, 400);
+  if (!parsed.success) return withoutModel(ticket, json({ error: "Nie udało się odczytać danych misji." }, 400));
+  if (!mission) return withoutModel(ticket, json({ error: "Wybierz dostępną misję." }, 400));
 
   const fieldSchema = z.strictObject(Object.fromEntries(mission.fields.map(({ id, maxLength, optional }) => {
     const field = z.string().max(maxLength).trim();
@@ -35,11 +39,11 @@ export async function POST(request: Request) {
   })));
   const fields = fieldSchema.safeParse(parsed.data.fields);
   if (!fields.success) {
-    return json({
+    return withoutModel(ticket, json({
       error: mission.kind === "inventory"
         ? `Wklej datę sprawdzenia i wiersze produktów jako tekst o długości do ${inventoryInputLimit} znaków.`
         : "Uzupełnij wymagane pola, przestrzegając limitów długości.",
-    }, 400);
+    }, 400));
   }
 
   if (mission.kind === "inventory") {
@@ -58,11 +62,11 @@ export async function POST(request: Request) {
   }
 
   const criteria = mission.kind === "comparison" ? parseComparisonCriteria(fields.data.criteria) : [];
-  if (!criteria) return json({ error: comparisonCriteriaHint }, 400);
+  if (!criteria) return withoutModel(ticket, json({ error: comparisonCriteriaHint }, 400));
 
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   const model = getChatModelId();
-  if (!apiKey || !model) return json({ error: "Agent jest chwilowo niedostępny." }, 503);
+  if (!apiKey || !model) return withoutModel(ticket, json({ error: "Agent jest chwilowo niedostępny." }, 503));
 
   const meter = usageMeter(auth.session, { endpoint: "missions", ticket });
   const deadline = AbortSignal.timeout(55_000);

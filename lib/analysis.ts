@@ -1,3 +1,5 @@
+export const analysisMessageLimit = 12_000;
+
 export type Analysis = {
   category: "sales" | "support" | "billing" | "unknown";
   priority: "normal" | "high";

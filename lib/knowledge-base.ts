@@ -1,3 +1,5 @@
+import { textLimitError } from "./text-limit.ts";
+
 export type KnowledgeDocument = { id: string; title: string; createdAt: string; chunkCount: number };
 export type KnowledgeUploadStage = "split" | "embed" | "save";
 export type KnowledgeUploadEvent =
@@ -16,10 +18,16 @@ export type KnowledgeChunkingMode = (typeof knowledgeChunkingModes)[number];
 export const knowledgeContentLimit = 20_000;
 const chunkLimit = 800;
 
+export function knowledgeFieldErrors(title: string, content: string) {
+  return {
+    title: title.trim() ? undefined : "Wpisz tytuł dokumentu.",
+    content: textLimitError(content, knowledgeContentLimit) ?? (content.trim() ? undefined : "Wklej treść dokumentu."),
+  };
+}
+
 export function knowledgeInputError(title: string, content: string) {
-  if (!title.trim()) return "Wpisz tytuł dokumentu.";
-  if (!content.trim()) return "Wklej treść dokumentu.";
-  if (content.length > knowledgeContentLimit) return "Treść może mieć najwyżej 20 000 znaków.";
+  const errors = knowledgeFieldErrors(title, content);
+  return errors.title ?? errors.content;
 }
 
 export function splitKnowledgeContent(content: string, mode: KnowledgeChunkingMode = "paragraphs"): string[] {

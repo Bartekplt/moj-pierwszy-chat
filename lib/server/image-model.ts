@@ -20,6 +20,7 @@ export function imageModelWithResponseMetadata(apiKey: string) {
         model: input.model,
         messages: [{ role: "user", content: input.prompt }],
         modalities: ["image", "text"],
+        max_tokens: 4096,
         stream: false,
       }),
     });

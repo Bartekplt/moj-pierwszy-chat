@@ -1,10 +1,60 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { APICallError, NoImageGeneratedError } from "ai";
-import { generatePicture, validateImagePrompt } from "../lib/server/image-generation.ts";
+import { createImageTool, generatePicture, validateImagePrompt } from "../lib/server/image-generation.ts";
+import { createChatTask } from "../lib/server/chat-task.ts";
 import { classifyImageError } from "../lib/server/image-errors.ts";
 import { imageFailureMessages, publicImageError } from "../lib/image-errors.ts";
 import { imageFailureToShow } from "../lib/images.ts";
+
+test("grafika w czacie może wrócić po 10 sekundach, a po 45 sekundach żądanie jest przerywane bez ponowienia", async t => {
+  const timers = [];
+  t.mock.method(AbortSignal, "timeout", ms => {
+    const controller = new AbortController();
+    timers.push({ ms, controller });
+    return controller.signal;
+  });
+  const expire = elapsed => {
+    for (const { ms, controller } of timers) {
+      if (ms <= elapsed) controller.abort(new DOMException("Koniec czasu", "TimeoutError"));
+    }
+  };
+  const logged = Promise.withResolvers();
+  t.mock.method(console, "warn", (_name, info) => logged.resolve(info.code));
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  let calls = 0;
+  let requestSignal;
+  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+    calls++;
+    requestSignal = signal;
+    expire(44_999);
+    signal.throwIfAborted();
+    if (calls === 2) {
+      expire(45_000);
+      signal.throwIfAborted();
+    }
+    return Response.json({ choices: [{ message: { images: [{ image_url: { url: png } }] } }] });
+  });
+  function run() {
+    timers.length = 0;
+    const { signal } = new AbortController();
+    const task = createChatTask(signal, performance.now());
+    const tools = task.limitTools({ generujObraz: createImageTool("test-only-key", signal) });
+    return tools.generujObraz.execute({ prompt: "Plecak" }, { toolCallId: "image", messages: [] });
+  }
+  assert.equal((await run()).url, png);
+  await assert.rejects(run(), { message: imageFailureMessages.timeout });
+  assert.equal(requestSignal.aborted, true);
+  // Czat może zwrócić błąd wcześniej niż dostawca zakończy przerwane żądanie.
+  assert.equal(await logged.promise, "timeout");
+  assert.equal(calls, 2);
+});
+
+test("opis błędu obrazu nie wymaga znajomości ustawień usługi", () => {
+  for (const message of Object.values(imageFailureMessages)) {
+    assert.doesNotMatch(message, /OpenRouter|Vercel|API_KEY|\.env|serwer/i);
+  }
+});
 
 test("błędy OpenRouter mają właściwe polskie komunikaty i bezpieczne logi", async () => {
   const originalWarn = console.warn;

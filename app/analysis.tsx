@@ -1,38 +1,45 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { validateAnalysis, type Analysis } from "../lib/analysis";
+import { analysisMessageLimit, validateAnalysis, type Analysis } from "../lib/analysis";
+import { textLimitError } from "../lib/text-limit";
+import { redirectExpiredSession } from "./session-screen";
 
 const categoryLabels = {
-  sales: "sales — produkt i oferta",
-  support: "support — konto, zamówienie lub dostawa",
-  billing: "billing — płatność, faktura lub zwrot",
-  unknown: "unknown — nierozpoznana sprawa",
+  sales: "Produkt i oferta",
+  support: "Konto, zamówienie lub dostawa",
+  billing: "Płatność, faktura lub zwrot",
+  unknown: "Nierozpoznana sprawa",
 };
 
-export default function MessageAnalysis({ leaving }: { leaving: boolean }) {
-  const [message, setMessage] = useState("");
-  const [result, setResult] = useState<Analysis | null>(null);
+export default function MessageAnalysis({ leaving, message, onMessageChange, result, onResultChange, waiting, setWaiting }: {
+  leaving: boolean;
+  message: string;
+  onMessageChange: (value: string) => void;
+  result: Analysis | null;
+  onResultChange: (value: Analysis | null) => void;
+  waiting: boolean;
+  setWaiting: (waiting: boolean) => void;
+}) {
   const [error, setError] = useState("");
-  const [waiting, setWaiting] = useState(false);
   const pending = useRef<AbortController | null>(null);
+  const lengthError = textLimitError(message, analysisMessageLimit);
+  const ready = !lengthError && Boolean(message.trim());
 
-  useEffect(() => () => { pending.current?.abort(); }, []);
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+  }, []);
   useEffect(() => {
-    if (leaving) {
-      pending.current?.abort();
-      setResult(null);
-      setMessage("");
-    }
+    if (leaving) pending.current?.abort();
   }, [leaving]);
 
   async function analyze(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!message.trim() || pending.current || leaving) return;
+    if (!ready || pending.current || leaving) return;
     const controller = new AbortController();
     pending.current = controller;
     setWaiting(true);
-    setResult(null);
     setError("");
     try {
       const response = await fetch("/api/agent", {
@@ -42,7 +49,7 @@ export default function MessageAnalysis({ leaving }: { leaving: boolean }) {
         signal: controller.signal,
       });
       if (response.status === 401) {
-        window.location.replace("/");
+        redirectExpiredSession("/");
         return;
       }
       const body: unknown = await response.json();
@@ -52,8 +59,8 @@ export default function MessageAnalysis({ leaving }: { leaving: boolean }) {
         throw new Error(detail);
       }
       const validated = validateAnalysis(body);
-      if (!validated.success) throw new Error("Serwer nie zwrócił poprawnego wyniku analizy.");
-      if (!controller.signal.aborted) setResult(validated.value);
+      if (!validated.success || !validated.value.draft.trim()) throw new Error("Nie udało się odczytać wyniku analizy. Spróbuj ponownie.");
+      if (!controller.signal.aborted) onResultChange(validated.value);
     } catch (failure) {
       if (!controller.signal.aborted) {
         setError(failure instanceof Error && !(failure instanceof TypeError) && !(failure instanceof SyntaxError)
@@ -70,8 +77,7 @@ export default function MessageAnalysis({ leaving }: { leaving: boolean }) {
 
   function cancel() {
     pending.current?.abort();
-    setResult(null);
-    setError("Analiza została anulowana. Nie utworzono wyniku.");
+    setError("Analiza została anulowana.");
   }
 
   return (
@@ -80,31 +86,35 @@ export default function MessageAnalysis({ leaving }: { leaving: boolean }) {
       <form onSubmit={analyze}>
         <label htmlFor="analysis-message">Wiadomość klienta</label>
         <textarea
-          id="analysis-message" value={message} rows={6} maxLength={12000}
+          id="analysis-message" value={message} rows={6}
+          aria-invalid={Boolean(lengthError)} aria-describedby={lengthError ? "analysis-length" : undefined}
           placeholder="Wklej wiadomość klienta…" disabled={waiting || leaving}
-          onChange={(event) => { setMessage(event.target.value); setResult(null); setError(""); }}
+          onChange={(event) => { onMessageChange(event.target.value); onResultChange(null); setError(""); }}
         />
+        {lengthError && <p className="error" id="analysis-length" role="alert">{lengthError}</p>}
         <div className="analysis-actions">
-          <button type="submit" disabled={waiting || leaving || !message.trim()}>
+          <button type="submit" disabled={waiting || leaving || !ready}>
             {waiting ? "Analizuję…" : "Analizuj wiadomość"}
           </button>
           {waiting && <button type="button" className="secondary" onClick={cancel} disabled={leaving}>Przerwij analizę</button>}
         </div>
       </form>
-      {waiting && <p className="status" role="status">Czekam na pełny, zweryfikowany wynik…</p>}
-      {error && <p className="error" role="alert">{error}</p>}
-      {result && (
+      {waiting && <p className="status" role="status">
+        {result ? "Przygotowuję nowy szkic. Poniżej widzisz poprzedni." : "Sprawdzam wiadomość i przygotowuję szkic…"}
+      </p>}
+      {error && <p className="error" role="alert">{error}{result && " Poniżej widzisz poprzedni szkic."}</p>}
+      {!leaving && result && (
         <section className="analysis-result" aria-label="Wynik analizy" aria-live="polite">
-          <h2>Wynik analizy — szkic</h2>
+          <h2>Podsumowanie</h2>
           <dl>
             <dt>Kategoria</dt><dd>{categoryLabels[result.category]}</dd>
-            <dt>Priorytet</dt><dd>{result.priority === "high" ? "high — wysoki" : "normal — normalny"}</dd>
+            <dt>Priorytet</dt><dd>{result.priority === "high" ? "Wysoki" : "Normalny"}</dd>
             <dt>Status sprawdzenia</dt>
-            <dd>{result.needs_review ? "Wymaga sprawdzenia przez pracownika (needs_review = true)" : "Nie wymaga dodatkowego sprawdzenia według analizy (needs_review = false)"}</dd>
+            <dd>{result.needs_review ? "Potrzebna jest dodatkowa weryfikacja." : "Boguś nie wykrył spraw wymagających dodatkowej weryfikacji."}</dd>
           </dl>
           <h3>Szkic odpowiedzi</h3>
           <p className="draft">{result.draft}</p>
-          <p className="status">Szkic do wykorzystania w obsłudze klienta, także gdy needs_review = false.</p>
+          <p className="status">Przeczytaj szkic przed wysłaniem go klientowi.</p>
         </section>
       )}
     </section>

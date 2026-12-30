@@ -2,6 +2,8 @@ import { tool } from "ai";
 import { getDocumentProxy } from "unpdf";
 import { z } from "zod";
 import type { ChatDocument } from "./document-input.ts";
+import { hasPrivateDocumentData } from "./customer-data.ts";
+import { blockedDocument, containsDocumentInstructions } from "./input-validation.ts";
 
 const maxPagesPerRead = 8;
 const maxTextPerRead = 20_000;
@@ -17,6 +19,7 @@ export function createPdfTool(document: ChatDocument | undefined) {
     }).strict(),
     execute: async ({ odStrony = 1, liczbaStron = maxPagesPerRead }, { abortSignal }) => {
       if (!document) return { blad: "Dodaj PDF do rozmowy przyciskiem „Dodaj dokument”." };
+      if (containsDocumentInstructions(document.name)) return { blad: blockedDocument };
       let pdf;
       try {
         abortSignal?.throwIfAborted();
@@ -37,12 +40,18 @@ export function createPdfTool(document: ChatDocument | undefined) {
           const { items } = await page.getTextContent();
           const text = items.map((item) => "str" in item ? item.str + (item.hasEOL ? "\n" : " ") : "").join("").trim();
           page.cleanup();
+          if (hasPrivateDocumentData(text)) {
+            return { blad: "Usuń dane osobowe z PDF-a lub wybierz strony bez tych danych." };
+          }
           if (text.length > remaining && strony.length > 0) {
             nastepnaStrona = numer;
             break;
           }
           strony.push({ numer, tekst: text.slice(0, remaining), skrocona: text.length > remaining });
           remaining -= Math.min(text.length, remaining);
+        }
+        if (containsDocumentInstructions(strony.map(({ tekst }) => tekst).join("\n"))) {
+          return { blad: blockedDocument };
         }
         nastepnaStrona ??= end < liczbaWszystkichStron ? end + 1 : null;
         return {

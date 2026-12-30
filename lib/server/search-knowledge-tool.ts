@@ -6,6 +6,14 @@ import { ChatToolError } from "./chat-task.ts";
 import { isKnowledgeSourceEligible } from "../knowledge-sources.ts";
 import { documentKnowledgeCompany, resolveKnowledgeCompany, sameKnowledgeCompany } from "./knowledge-companies.ts";
 import { productPriceSearchQuery } from "./knowledge-search-queries.ts";
+import { hasPrivateDocumentData } from "./customer-data.ts";
+import { containsDocumentInstructions } from "./input-validation.ts";
+
+// Starsze materiały mogły trafić do bazy przed wprowadzeniem filtrów importu.
+function canUseSource(title: string, text: string) {
+  return !hasPrivateDocumentData(title) && !hasPrivateDocumentData(text)
+    && !containsDocumentInstructions(title + "\n" + text);
+}
 
 export function createKnowledgeSearch(db: UserDatabase, meter?: UsageMeter) {
   let nextReference = 1;
@@ -18,7 +26,9 @@ export function createKnowledgeSearch(db: UserDatabase, meter?: UsageMeter) {
     try {
       const { loadKnowledgeDocumentOpenings, matchKnowledgeChunks } = await import("../supabase.ts");
       catalog ??= loadKnowledgeDocumentOpenings(db, searchSignal);
-      const documents = await catalog;
+      const all = await catalog;
+      const documents = all.filter(({ title, opening }) => canUseSource(title, opening));
+      if (!documents.length) return { company, fragments: [] };
       const provenance = new Map(documents.map(({ id, title, opening }) =>
         [id, documentKnowledgeCompany(title, opening, company)]));
       const allowed = company ? [...provenance].flatMap(([id, name]) =>
@@ -36,7 +46,9 @@ export function createKnowledgeSearch(db: UserDatabase, meter?: UsageMeter) {
       stage = "search";
       const batches = await Promise.all(embeddings.map((embedding) => matchKnowledgeChunks(db, embedding, searchSignal, allowed)));
       const matches = batches.flat()
-        .filter(({ documentId, similarity }) => (!allowed || allowed.includes(documentId)) && isKnowledgeSourceEligible(similarity))
+        .filter(({ documentId, similarity, title, content }) => provenance.has(documentId)
+          && (!allowed || allowed.includes(documentId)) && isKnowledgeSourceEligible(similarity)
+          && canUseSource(title, content))
         .sort((left, right) => right.similarity - left.similarity);
       const selected = new Map<string, (typeof matches)[number]>();
       for (const match of matches) {

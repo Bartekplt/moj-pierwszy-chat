@@ -1,11 +1,12 @@
-import Link from "next/link";
+import WorkspaceHeader from "../workspace-header";
+import Link from "../page-link";
 import { requirePageSession } from "../../lib/server/page-auth.ts";
 import { listConversations } from "../../lib/supabase";
 import ConversationList from "./conversation-list";
 
 export const dynamic = "force-dynamic";
 
-export const metadata = { title: "Historia rozmów | Mój chatbot" };
+export const metadata = { title: "Historia rozmów | Boguś" };
 
 const dateFormat = new Intl.DateTimeFormat("pl-PL", {
   dateStyle: "medium",
@@ -21,16 +22,11 @@ export default async function HistoryPage() {
   const conversations = await listConversations(client).catch(() => null);
   return (
     <main className="workspace history-workspace">
-      <header className="chat-header history-header">
-        <div className="brand">
-          <span className="chat-mark" aria-hidden="true" />
-          <h1>Historia rozmów</h1>
-        </div>
-        <div className="header-actions">
-          <Link className="workspace-link" href="/" prefetch={false}>Wróć do czatu</Link>
-          <Link className="workspace-link history-new" href="/?new=1" prefetch={false}>Nowa rozmowa</Link>
-        </div>
-      </header>
+      <WorkspaceHeader />
+      <div className="workspace-title">
+        <h1>Historia rozmów</h1>
+        <Link className="workspace-link primary" href="/?new=1" prefetch={false}>+ Nowa rozmowa</Link>
+      </div>
       {conversations === null ? (
         <p className="error" role="alert">Nie udało się wczytać historii. Odśwież stronę, aby spróbować ponownie.</p>
       ) : (
